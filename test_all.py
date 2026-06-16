@@ -630,6 +630,326 @@ class TestPipelineAndFormat(unittest.TestCase):
         self.assertFalse(data['has_uncorrectable'])
 
 
+class TestPipelineChaining(unittest.TestCase):
+
+    def test_hamming_pipe_encode_decode(self):
+        enc = subprocess.run(
+            [sys.executable, 'cli.py', 'hamming', 'encode', '--text', 'Pipeline!', '--format', 'hex'],
+            capture_output=True, text=True, cwd=BASE
+        )
+        self.assertEqual(enc.returncode, 0)
+        hex_str = enc.stdout.strip()
+        dec = subprocess.run(
+            [sys.executable, 'cli.py', 'hamming', 'decode', '--format', 'hex'],
+            input=hex_str, capture_output=True, text=True, cwd=BASE
+        )
+        self.assertEqual(dec.returncode, 0)
+        self.assertEqual(dec.stdout.strip(), b'Pipeline!'.hex())
+
+    def test_rs_pipe_encode_decode(self):
+        enc = subprocess.run(
+            [sys.executable, 'cli.py', 'rs', 'encode', '--text', 'PipeRS', '--nsym', '4', '--format', 'hex'],
+            capture_output=True, text=True, cwd=BASE
+        )
+        self.assertEqual(enc.returncode, 0)
+        hex_str = enc.stdout.strip()
+        dec = subprocess.run(
+            [sys.executable, 'cli.py', 'rs', 'decode', '--nsym', '4', '--format', 'hex'],
+            input=hex_str, capture_output=True, text=True, cwd=BASE
+        )
+        self.assertEqual(dec.returncode, 0)
+        self.assertEqual(dec.stdout.strip(), b'PipeRS'.hex())
+
+    def test_hamming_pipe_json_roundtrip(self):
+        enc = subprocess.run(
+            [sys.executable, 'cli.py', 'hamming', 'encode', '--text', 'JSON pipe', '--format', 'json'],
+            capture_output=True, text=True, cwd=BASE
+        )
+        data = json.loads(enc.stdout)
+        hex_str = data['encoded_hex']
+        dec = subprocess.run(
+            [sys.executable, 'cli.py', 'hamming', 'decode', '--format', 'json'],
+            input=hex_str, capture_output=True, text=True, cwd=BASE
+        )
+        dec_data = json.loads(dec.stdout)
+        self.assertEqual(dec_data['recovered_text'], 'JSON pipe')
+        self.assertFalse(dec_data['has_uncorrectable'])
+
+
+class TestBatchOutputDir(unittest.TestCase):
+
+    def _make_files(self):
+        d = tempfile.mkdtemp()
+        sub = os.path.join(d, 'sub')
+        os.makedirs(sub)
+        with open(os.path.join(d, 'a.bin'), 'wb') as f:
+            f.write(b'alpha content')
+        with open(os.path.join(sub, 'b.bin'), 'wb') as f:
+            f.write(b'beta content')
+        return d
+
+    def test_batch_hamming_output_dir(self):
+        work = self._make_files()
+        try:
+            out_dir = os.path.join(work, 'encoded')
+            summary = os.path.join(work, 'summary.json')
+            r = subprocess.run(
+                [sys.executable, 'cli.py', 'batch', 'hamming',
+                 '--dir', work, '--recursive',
+                 '--output-dir', out_dir,
+                 '--format', 'json', '--out', summary],
+                cwd=BASE, capture_output=True, text=True
+            )
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertTrue(os.path.exists(os.path.join(out_dir, 'a.bin.ham')))
+            self.assertTrue(os.path.exists(os.path.join(out_dir, 'sub', 'b.bin.ham')))
+            with open(summary, encoding='utf-8') as f:
+                data = json.load(f)
+            self.assertGreaterEqual(len(data), 2)
+            ok_entries = [e for e in data if e['success']]
+            for e in ok_entries:
+                self.assertTrue(e['output_file'],
+                                "output_file should not be empty: {}".format(e))
+                self.assertTrue(os.path.exists(e['output_file']),
+                                "output file should exist: {}".format(e['output_file']))
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+
+    def test_batch_rs_output_dir(self):
+        work = self._make_files()
+        try:
+            out_dir = os.path.join(work, 'rs_out')
+            r = subprocess.run(
+                [sys.executable, 'cli.py', 'batch', 'rs',
+                 '--dir', work, '--recursive', '--nsym', '6',
+                 '--output-dir', out_dir,
+                 '--format', 'text'],
+                cwd=BASE, capture_output=True, text=True
+            )
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertTrue(os.path.exists(os.path.join(out_dir, 'a.bin.rs6')))
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+
+    def test_batch_missing_files_reported(self):
+        work = tempfile.mkdtemp()
+        try:
+            good = os.path.join(work, 'good.bin')
+            with open(good, 'wb') as f:
+                f.write(b'ok')
+            r = subprocess.run(
+                [sys.executable, 'cli.py', 'batch', 'crc32',
+                 '--files', good, 'does_not_exist.bin',
+                 '--format', 'json'],
+                cwd=BASE, capture_output=True, text=True
+            )
+            self.assertEqual(r.returncode, 0, r.stderr)
+            data = json.loads(r.stdout)
+            self.assertEqual(len(data), 2)
+            successes = [e for e in data if e['success']]
+            failures = [e for e in data if not e['success']]
+            self.assertEqual(len(successes), 1)
+            self.assertEqual(len(failures), 1)
+            self.assertIn('File not found', failures[0]['error'])
+            self.assertIn('does_not_exist', failures[0]['path'])
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+
+    def test_batch_output_file_skips_output_dir(self):
+        work = self._make_files()
+        try:
+            out_dir = os.path.join(work, 'out_ham')
+            r1 = subprocess.run(
+                [sys.executable, 'cli.py', 'batch', 'hamming',
+                 '--dir', work, '--recursive',
+                 '--output-dir', out_dir, '--format', 'json'],
+                cwd=BASE, capture_output=True, text=True
+            )
+            self.assertEqual(r1.returncode, 0, r1.stderr)
+            first_count = len(json.loads(r1.stdout))
+            r2 = subprocess.run(
+                [sys.executable, 'cli.py', 'batch', 'hamming',
+                 '--dir', work, '--recursive',
+                 '--output-dir', out_dir, '--format', 'json'],
+                cwd=BASE, capture_output=True, text=True
+            )
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            second_count = len(json.loads(r2.stdout))
+            self.assertEqual(first_count, second_count,
+                             "Second run should not pick up output dir files")
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+
+
+class TestManifest(unittest.TestCase):
+
+    def _make_files(self):
+        d = tempfile.mkdtemp()
+        sub = os.path.join(d, 'subdir')
+        os.makedirs(sub)
+        with open(os.path.join(d, 'file1.bin'), 'wb') as f:
+            f.write(b'first file content')
+        with open(os.path.join(sub, 'file2.bin'), 'wb') as f:
+            f.write(b'second file content')
+        return d
+
+    def test_manifest_generate_crc32(self):
+        work = self._make_files()
+        try:
+            man_file = os.path.join(work, 'manifest.json')
+            r = subprocess.run(
+                [sys.executable, 'cli.py', 'manifest', 'generate',
+                 '--dir', work, '--algorithm', 'crc32',
+                 '--recursive', '--out', man_file],
+                cwd=BASE, capture_output=True, text=True
+            )
+            self.assertEqual(r.returncode, 0, r.stderr)
+            with open(man_file, encoding='utf-8') as f:
+                m = json.load(f)
+            self.assertEqual(m['algorithm'], 'crc32')
+            self.assertEqual(m['entry_count'], 2)
+            self.assertEqual(len(m['entries']), 2)
+            for e in m['entries']:
+                self.assertIn('crc32', e)
+                self.assertIn('path', e)
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+
+    def test_manifest_verify_unchanged(self):
+        work = self._make_files()
+        try:
+            man_file = os.path.join(work, 'manifest.json')
+            subprocess.run(
+                [sys.executable, 'cli.py', 'manifest', 'generate',
+                 '--dir', work, '--algorithm', 'crc32',
+                 '--recursive', '--out', man_file],
+                cwd=BASE, capture_output=True, check=True
+            )
+            r = subprocess.run(
+                [sys.executable, 'cli.py', 'manifest', 'verify',
+                 '--manifest', man_file, '--format', 'json'],
+                cwd=BASE, capture_output=True, text=True
+            )
+            data = json.loads(r.stdout)
+            self.assertEqual(data['summary']['unchanged'], 2)
+            self.assertEqual(data['summary']['changed'], 0)
+            self.assertEqual(data['summary']['missing'], 0)
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+
+    def test_manifest_verify_changed(self):
+        work = self._make_files()
+        try:
+            man_file = os.path.join(work, 'manifest.json')
+            subprocess.run(
+                [sys.executable, 'cli.py', 'manifest', 'generate',
+                 '--dir', work, '--algorithm', 'crc32',
+                 '--recursive', '--out', man_file],
+                cwd=BASE, capture_output=True, check=True
+            )
+            with open(os.path.join(work, 'file1.bin'), 'ab') as f:
+                f.write(b' modified!')
+            r = subprocess.run(
+                [sys.executable, 'cli.py', 'manifest', 'verify',
+                 '--manifest', man_file, '--format', 'json'],
+                cwd=BASE, capture_output=True, text=True
+            )
+            self.assertEqual(r.returncode, 2)
+            data = json.loads(r.stdout)
+            self.assertEqual(data['summary']['changed'], 1)
+            self.assertEqual(data['summary']['unchanged'], 1)
+            changed_items = [x for x in data['results'] if x['status'] == 'changed']
+            self.assertEqual(len(changed_items), 1)
+            self.assertIn('file1.bin', changed_items[0]['path'])
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+
+    def test_manifest_verify_missing(self):
+        work = self._make_files()
+        try:
+            man_file = os.path.join(work, 'manifest.json')
+            subprocess.run(
+                [sys.executable, 'cli.py', 'manifest', 'generate',
+                 '--dir', work, '--algorithm', 'crc32',
+                 '--recursive', '--out', man_file],
+                cwd=BASE, capture_output=True, check=True
+            )
+            os.unlink(os.path.join(work, 'file1.bin'))
+            r = subprocess.run(
+                [sys.executable, 'cli.py', 'manifest', 'verify',
+                 '--manifest', man_file, '--format', 'json'],
+                cwd=BASE, capture_output=True, text=True
+            )
+            self.assertEqual(r.returncode, 2)
+            data = json.loads(r.stdout)
+            self.assertEqual(data['summary']['missing'], 1)
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+
+    def test_manifest_verify_added(self):
+        work = self._make_files()
+        try:
+            man_file = os.path.join(work, 'manifest.json')
+            subprocess.run(
+                [sys.executable, 'cli.py', 'manifest', 'generate',
+                 '--dir', work, '--algorithm', 'crc32',
+                 '--recursive', '--out', man_file],
+                cwd=BASE, capture_output=True, check=True
+            )
+            with open(os.path.join(work, 'newfile.bin'), 'wb') as f:
+                f.write(b'brand new')
+            r = subprocess.run(
+                [sys.executable, 'cli.py', 'manifest', 'verify',
+                 '--manifest', man_file, '--format', 'json'],
+                cwd=BASE, capture_output=True, text=True
+            )
+            data = json.loads(r.stdout)
+            self.assertEqual(data['summary']['added'], 1)
+            added = [x for x in data['results'] if x['status'] == 'added']
+            self.assertIn('newfile.bin', added[0]['path'])
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+
+    def test_manifest_hamming_algorithm(self):
+        work = self._make_files()
+        try:
+            man_file = os.path.join(work, 'man_ham.json')
+            r = subprocess.run(
+                [sys.executable, 'cli.py', 'manifest', 'generate',
+                 '--dir', work, '--algorithm', 'hamming',
+                 '--recursive', '--out', man_file],
+                cwd=BASE, capture_output=True, text=True
+            )
+            self.assertEqual(r.returncode, 0, r.stderr)
+            with open(man_file, encoding='utf-8') as f:
+                m = json.load(f)
+            self.assertEqual(m['algorithm'], 'hamming')
+            for e in m['entries']:
+                self.assertIn('hamming_hex', e)
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+
+    def test_manifest_text_output(self):
+        work = self._make_files()
+        try:
+            man_file = os.path.join(work, 'manifest.json')
+            subprocess.run(
+                [sys.executable, 'cli.py', 'manifest', 'generate',
+                 '--dir', work, '--algorithm', 'crc32',
+                 '--recursive', '--out', man_file],
+                cwd=BASE, capture_output=True, check=True
+            )
+            r = subprocess.run(
+                [sys.executable, 'cli.py', 'manifest', 'verify',
+                 '--manifest', man_file, '--format', 'text'],
+                cwd=BASE, capture_output=True, text=True
+            )
+            self.assertIn('[OK]', r.stdout)
+            self.assertIn('Unchanged: 2', r.stdout)
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+
+
 class TestCLIIntegration(unittest.TestCase):
 
     def test_crc32_cli_text(self):

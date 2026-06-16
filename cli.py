@@ -1,17 +1,17 @@
 """
 CRC 与纠错码工具库 - 命令行入口
 
-管道风格: 所有命令均可从 stdin 读入、输出到 stdout。
-用 --format 控制输出: text(默认) / hex / binary / json
+Pipeline-ready CLI: stdin/stdout, --format hex|binary|json, batch mode, manifest.
 
-用法:
+Usage:
   echo -n "hello" | python cli.py crc32
   python cli.py crc32 --text "123456789" --format json
   python cli.py hamming encode --text "Hi" --format hex
-  python cli.py hamming decode --text <hex_string>
+  python cli.py hamming decode --text <hex>
   python cli.py rs encode --text "Hello" --nsym 6 --format binary --out encoded.bin
-  python cli.py rs decode --file encoded.bin --nsym 6 --erase-file erasures.txt --out recovered.bin
-  python cli.py batch crc32 --dir data/ --format json --out results.json
+  python cli.py batch crc32 --dir data/ --output-dir out/ --format json
+  python cli.py manifest generate --dir data/ --out manifest.json
+  python cli.py manifest verify --manifest manifest.json
 """
 
 import argparse
@@ -20,6 +20,7 @@ import os
 import json
 import csv
 import io
+import hashlib
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -63,8 +64,18 @@ def _read_decode_bytes(args, as_hex=False):
     if text_val is not None:
         return bytes.fromhex(text_val), None
     if not sys.stdin.isatty():
-        data = sys.stdin.buffer.read()
-        return data, '<stdin>'
+        raw = sys.stdin.buffer.read()
+        if as_hex:
+            text = raw.decode('utf-8').strip()
+            return bytes.fromhex(text), '<stdin>'
+        else:
+            try:
+                text = raw.decode('utf-8').strip()
+                if text and all(c in '0123456789abcdefABCDEF' for c in text):
+                    return bytes.fromhex(text), '<stdin>'
+            except (UnicodeDecodeError, ValueError):
+                pass
+            return raw, '<stdin>'
     print("Error: need --text, --hex, --file or pipe stdin", file=sys.stderr)
     sys.exit(1)
 
@@ -175,11 +186,12 @@ def cmd_hamming_encode(args):
     fmt = _get_format(args)
     blocks = hamming_encode_bytes(data)
     hex_str = hamming_blocks_to_hex(blocks)
+    out_path = getattr(args, 'out', None)
 
     if fmt == 'hex':
-        _output_result(hex_str, fmt, getattr(args, 'out', None))
+        _output_result(hex_str, fmt, out_path)
     elif fmt == 'binary':
-        _output_result(bytes.fromhex(hex_str), fmt, getattr(args, 'out', None))
+        _output_result(bytes.fromhex(hex_str), fmt, out_path)
     elif fmt == 'json':
         result = {
             'algorithm': 'hamming_encode',
@@ -187,9 +199,10 @@ def cmd_hamming_encode(args):
             'blocks': len(blocks),
             'block_bits': BLOCK_BITS,
             'encoded_hex': hex_str,
+            'output_file': out_path or '',
             'source': src or '',
         }
-        _output_result(result, fmt, getattr(args, 'out', None))
+        _output_result(result, fmt, out_path)
     else:
         print("=" * 55)
         print("Hamming SEC-DED Encode")
@@ -207,10 +220,10 @@ def cmd_hamming_encode(args):
         print("=== Copy-to-decode hex:")
         print(hex_str)
 
-        if getattr(args, 'out', None):
-            with open(args.out, 'w', encoding='utf-8') as f:
+        if out_path:
+            with open(out_path, 'w', encoding='utf-8') as f:
                 f.write(hex_str + '\n')
-            print("\nWrote: {}".format(args.out))
+            print("\nWrote: {}".format(out_path))
 
 
 def cmd_hamming_decode(args):
@@ -228,14 +241,15 @@ def cmd_hamming_decode(args):
     decoded, errors = hamming_decode_bytes(blocks)
     fmt = _get_format(args)
     has_bad = any(e['error_type'] == 'double' for e in errors)
+    out_path = getattr(args, 'out', None)
 
     if fmt == 'hex':
-        _output_result(decoded.hex(), fmt, getattr(args, 'out', None))
+        _output_result(decoded.hex(), fmt, out_path if not has_bad else None)
     elif fmt == 'binary':
         if has_bad:
             print("[WARN] Uncorrectable errors, not writing binary", file=sys.stderr)
         else:
-            _output_result(decoded, fmt, getattr(args, 'out', None))
+            _output_result(decoded, fmt, out_path)
     elif fmt == 'json':
         result = {
             'algorithm': 'hamming_decode',
@@ -244,13 +258,14 @@ def cmd_hamming_decode(args):
             'has_uncorrectable': has_bad,
             'recovered_hex': decoded.hex(),
             'errors': errors,
+            'output_file': out_path if (out_path and not has_bad) else '',
             'source': src or '',
         }
         try:
             result['recovered_text'] = decoded.decode('utf-8')
         except UnicodeDecodeError:
             pass
-        _output_result(result, fmt, getattr(args, 'out', None))
+        _output_result(result, fmt, None)
     else:
         print("=" * 55)
         print("Hamming SEC-DED Decode")
@@ -279,13 +294,13 @@ def cmd_hamming_decode(args):
         if has_bad:
             print("[WARN] Uncorrectable errors present!")
 
-        if getattr(args, 'out', None):
+        if out_path:
             if has_bad:
-                print("[WARN] Not writing {} (uncorrectable errors)".format(args.out))
+                print("[WARN] Not writing {} (uncorrectable errors)".format(out_path))
             else:
-                with open(args.out, 'wb') as f:
+                with open(out_path, 'wb') as f:
                     f.write(decoded)
-                print("Wrote: {}".format(args.out))
+                print("Wrote: {}".format(out_path))
 
 
 def cmd_rs_encode(args):
@@ -293,11 +308,12 @@ def cmd_rs_encode(args):
     fmt = _get_format(args)
     nsym = args.nsym
     encoded = rs_encode(data, nsym)
+    out_path = getattr(args, 'out', None)
 
     if fmt == 'hex':
-        _output_result(encoded.hex(), fmt, getattr(args, 'out', None))
+        _output_result(encoded.hex(), fmt, out_path)
     elif fmt == 'binary':
-        _output_result(encoded, fmt, getattr(args, 'out', None))
+        _output_result(encoded, fmt, out_path)
     elif fmt == 'json':
         result = {
             'algorithm': 'rs_encode',
@@ -307,9 +323,10 @@ def cmd_rs_encode(args):
             'encoded_size': len(encoded),
             'data_hex': encoded[:len(data)].hex(),
             'ecc_hex': encoded[len(data):].hex(),
+            'output_file': out_path or '',
             'source': src or '',
         }
-        _output_result(result, fmt, getattr(args, 'out', None))
+        _output_result(result, fmt, out_path)
     else:
         print("=" * 55)
         print("Reed-Solomon Encode")
@@ -321,10 +338,10 @@ def cmd_rs_encode(args):
         print("Encoded:    {} bytes".format(len(encoded)))
         print("Hex:        {}".format(encoded.hex()))
 
-        if getattr(args, 'out', None):
-            with open(args.out, 'wb') as f:
+        if out_path:
+            with open(out_path, 'wb') as f:
                 f.write(encoded)
-            print("\nWrote: {}".format(args.out))
+            print("\nWrote: {}".format(out_path))
 
 
 def cmd_rs_decode(args):
@@ -332,6 +349,7 @@ def cmd_rs_decode(args):
     fmt = _get_format(args)
     nsym = args.nsym
     erase_pos = _read_erase_positions(args)
+    out_path = getattr(args, 'out', None)
 
     if getattr(args, 'errors', None):
         corrupted = bytearray(encoded)
@@ -344,12 +362,12 @@ def cmd_rs_decode(args):
     decoded, info = rs_decode(encoded, nsym, erase_pos=erase_pos)
 
     if fmt == 'hex':
-        _output_result(decoded.hex(), fmt, getattr(args, 'out', None))
+        _output_result(decoded.hex(), fmt, out_path if not info['failed'] else None)
     elif fmt == 'binary':
         if info['failed']:
             print("[WARN] Decode failed, not writing binary", file=sys.stderr)
         else:
-            _output_result(decoded, fmt, getattr(args, 'out', None))
+            _output_result(decoded, fmt, out_path)
     elif fmt == 'json':
         result = {
             'algorithm': 'rs_decode',
@@ -362,13 +380,14 @@ def cmd_rs_decode(args):
             'error_values': info['error_values'],
             'failure_reason': info['failure_reason'],
             'recovered_hex': decoded.hex(),
+            'output_file': out_path if (out_path and not info['failed']) else '',
             'source': src or '',
         }
         try:
             result['recovered_text'] = decoded.decode('utf-8')
         except UnicodeDecodeError:
             pass
-        _output_result(result, fmt, getattr(args, 'out', None))
+        _output_result(result, fmt, None)
     else:
         print("=" * 55)
         print("Reed-Solomon Decode")
@@ -398,25 +417,29 @@ def cmd_rs_decode(args):
         except UnicodeDecodeError:
             print("Recovered hex: {}".format(decoded.hex()))
 
-        if getattr(args, 'out', None):
+        if out_path:
             if info['failed']:
-                print("\n[WARN] Decode failed, not writing {}".format(args.out))
+                print("\n[WARN] Decode failed, not writing {}".format(out_path))
             else:
-                with open(args.out, 'wb') as f:
+                with open(out_path, 'wb') as f:
                     f.write(decoded)
-                print("\nWrote: {}".format(args.out))
+                print("\nWrote: {}".format(out_path))
 
 
-def _collect_files(args):
+def _collect_files_batch(args):
     base_dir = getattr(args, 'dir', None)
     out_path = getattr(args, 'out', None)
+    output_dir = getattr(args, 'output_dir', None)
     skip_exts = {'.json', '.csv'}
-    files = []
     explicit = getattr(args, 'files', None) or []
 
+    entries = []
     for p in explicit:
-        if os.path.isfile(p):
-            files.append(os.path.abspath(p))
+        abspath = os.path.abspath(p)
+        if os.path.isfile(abspath):
+            entries.append(abspath)
+        else:
+            entries.append(('__missing__', abspath, "File not found"))
 
     if base_dir and os.path.isdir(base_dir):
         base_dir = os.path.abspath(base_dir)
@@ -427,19 +450,43 @@ def _collect_files(args):
                 full = os.path.join(root, n)
                 if out_path and os.path.abspath(full) == os.path.abspath(out_path):
                     continue
+                if output_dir and full.startswith(os.path.abspath(output_dir)):
+                    continue
                 _, ext = os.path.splitext(n)
                 if ext.lower() in skip_exts:
                     continue
-                files.append(full)
+                entries.append(full)
+
+    files = []
+    missing = []
+    for e in entries:
+        if isinstance(e, tuple):
+            missing.append((e[1], e[2]))
+        else:
+            files.append(e)
 
     files = sorted(set(files))
     base = base_dir or os.getcwd()
-    return files, base
+    return files, missing, base
+
+
+def _make_output_path(relpath, algorithm, nsym, output_dir):
+    if not output_dir:
+        return None
+    if algorithm == 'crc32':
+        out_name = relpath + '.crc32'
+    elif algorithm == 'hamming':
+        out_name = relpath + '.ham'
+    elif algorithm == 'rs':
+        out_name = relpath + '.rs{}'.format(nsym)
+    else:
+        out_name = relpath + '.out'
+    return os.path.join(output_dir, out_name)
 
 
 def cmd_batch(args):
-    files, base = _collect_files(args)
-    if not files:
+    files, missing, base = _collect_files_batch(args)
+    if not files and not missing:
         print("Error: no files found", file=sys.stderr)
         sys.exit(1)
 
@@ -447,6 +494,11 @@ def cmd_batch(args):
     nsym = getattr(args, 'nsym', 6)
     fmt = getattr(args, 'format', 'text')
     out_path = getattr(args, 'out', None)
+    output_dir = getattr(args, 'output_dir', None)
+
+    if output_dir:
+        os.makedirs(output_dir, exist_ok=True)
+
     results = []
 
     for abspath in files:
@@ -454,6 +506,7 @@ def cmd_batch(args):
             relpath = os.path.relpath(abspath, base)
         except ValueError:
             relpath = abspath
+        out_file = _make_output_path(relpath, algorithm, nsym, output_dir) if output_dir else ''
         entry = {
             'path': relpath,
             'abspath': abspath,
@@ -461,7 +514,7 @@ def cmd_batch(args):
             'algorithm': algorithm,
             'success': False,
             'error': '',
-            'output_file': '',
+            'output_file': out_file,
         }
         try:
             with open(abspath, 'rb') as f:
@@ -472,22 +525,50 @@ def cmd_batch(args):
                 val = crc32(data)
                 entry['crc32'] = '0x{:08X}'.format(val)
                 entry['success'] = True
+                if out_file:
+                    with open(out_file, 'w', encoding='utf-8') as f:
+                        f.write(entry['crc32'] + '\n')
             elif algorithm == 'hamming':
                 blocks = hamming_encode_bytes(data)
                 hex_str = hamming_blocks_to_hex(blocks)
                 entry['hamming_blocks'] = len(blocks)
                 entry['hamming_hex'] = hex_str
                 entry['success'] = True
+                if out_file:
+                    os.makedirs(os.path.dirname(out_file), exist_ok=True)
+                    with open(out_file, 'w', encoding='utf-8') as f:
+                        f.write(hex_str + '\n')
             elif algorithm == 'rs':
                 enc = rs_encode(data, nsym)
                 entry['rs_nsym'] = nsym
                 entry['rs_encoded_hex'] = enc.hex()
                 entry['rs_encoded_size'] = len(enc)
                 entry['success'] = True
+                if out_file:
+                    os.makedirs(os.path.dirname(out_file), exist_ok=True)
+                    with open(out_file, 'wb') as f:
+                        f.write(enc)
         except Exception as e:
             entry['error'] = str(e)
 
         results.append(entry)
+
+    for abspath, err_msg in missing:
+        try:
+            relpath = os.path.relpath(abspath, base)
+        except ValueError:
+            relpath = abspath
+        results.append({
+            'path': relpath,
+            'abspath': abspath,
+            'size': 0,
+            'algorithm': algorithm,
+            'success': False,
+            'error': err_msg,
+            'output_file': '',
+        })
+
+    results.sort(key=lambda r: r['path'])
 
     if fmt == 'json':
         _output_result(results, 'json', out_path)
@@ -522,7 +603,241 @@ def cmd_batch(args):
                 line += " nsym={} size={}".format(r['rs_nsym'], r['rs_encoded_size'])
             if r['error']:
                 line += " err={}".format(r['error'])
+            if r['output_file']:
+                line += " -> {}".format(r['output_file'])
             print(line)
+
+
+def cmd_manifest_generate(args):
+    base_dir = args.dir
+    if not base_dir or not os.path.isdir(base_dir):
+        print("Error: --dir must be an existing directory", file=sys.stderr)
+        sys.exit(1)
+
+    base_dir = os.path.abspath(base_dir)
+    algorithm = args.algorithm
+    nsym = getattr(args, 'nsym', 6)
+    out_path = getattr(args, 'out', None)
+    recursive = getattr(args, 'recursive', False)
+    fmt = getattr(args, 'format', 'json')
+
+    entries = []
+    for root, _, names in os.walk(base_dir):
+        if not recursive and root != base_dir:
+            continue
+        for n in sorted(names):
+            full = os.path.join(root, n)
+            if out_path and os.path.abspath(full) == os.path.abspath(out_path):
+                continue
+            relpath = os.path.relpath(full, base_dir)
+            try:
+                with open(full, 'rb') as f:
+                    data = f.read()
+                entry = {
+                    'path': relpath,
+                    'size': len(data),
+                }
+                if algorithm == 'crc32':
+                    entry['crc32'] = '0x{:08X}'.format(crc32(data))
+                elif algorithm == 'hamming':
+                    blocks = hamming_encode_bytes(data)
+                    entry['hamming_hex'] = hamming_blocks_to_hex(blocks)
+                    entry['hamming_blocks'] = len(blocks)
+                elif algorithm == 'rs':
+                    enc = rs_encode(data, nsym)
+                    entry['rs_nsym'] = nsym
+                    entry['rs_encoded_hex'] = enc.hex()
+                entries.append(entry)
+            except Exception as e:
+                entries.append({
+                    'path': relpath,
+                    'size': 0,
+                    'error': str(e),
+                })
+
+    manifest = {
+        'version': 1,
+        'algorithm': algorithm,
+        'base_dir': base_dir,
+        'recursive': recursive,
+        'entry_count': len(entries),
+        'entries': entries,
+    }
+    if algorithm == 'rs':
+        manifest['rs_nsym'] = nsym
+
+    if fmt == 'json':
+        _output_result(manifest, 'json', out_path)
+    else:
+        _output_result(manifest, 'json', out_path)
+
+
+def cmd_manifest_verify(args):
+    manifest_path = args.manifest
+    if not os.path.isfile(manifest_path):
+        print("Error: manifest file not found: {}".format(manifest_path), file=sys.stderr)
+        sys.exit(1)
+
+    with open(manifest_path, 'r', encoding='utf-8') as f:
+        manifest = json.load(f)
+
+    base_dir = manifest.get('base_dir', '')
+    algorithm = manifest.get('algorithm', 'crc32')
+    nsym = manifest.get('rs_nsym', 6)
+    fmt = getattr(args, 'format', 'text')
+    out_path = getattr(args, 'out', None)
+
+    existing_paths = {}
+    for e in manifest.get('entries', []):
+        existing_paths[e['path']] = e
+
+    current_files = set()
+    if os.path.isdir(base_dir):
+        recursive = manifest.get('recursive', False)
+        for root, _, names in os.walk(base_dir):
+            if not recursive and root != base_dir:
+                continue
+            for n in names:
+                if n == os.path.basename(manifest_path):
+                    continue
+                full = os.path.join(root, n)
+                rel = os.path.relpath(full, base_dir)
+                current_files.add(rel)
+
+    results = []
+    changed = 0
+    unchanged = 0
+    missing = 0
+    added = 0
+
+    for entry in manifest.get('entries', []):
+        path = entry['path']
+        result = {
+            'path': path,
+            'status': 'unknown',
+            'expected': '',
+            'actual': '',
+        }
+        full = os.path.join(base_dir, path)
+        if not os.path.isfile(full):
+            result['status'] = 'missing'
+            missing += 1
+            if 'crc32' in entry:
+                result['expected'] = entry['crc32']
+            results.append(result)
+            continue
+
+        try:
+            with open(full, 'rb') as f:
+                data = f.read()
+
+            if algorithm == 'crc32' and 'crc32' in entry:
+                actual = '0x{:08X}'.format(crc32(data))
+                expected = entry['crc32']
+                result['expected'] = expected
+                result['actual'] = actual
+                if actual == expected:
+                    result['status'] = 'unchanged'
+                    unchanged += 1
+                else:
+                    result['status'] = 'changed'
+                    changed += 1
+            elif algorithm == 'hamming' and 'hamming_hex' in entry:
+                blocks = hamming_encode_bytes(data)
+                actual = hamming_blocks_to_hex(blocks)
+                expected = entry['hamming_hex']
+                result['expected'] = expected[:20] + '...'
+                result['actual'] = actual[:20] + '...'
+                if actual == expected:
+                    result['status'] = 'unchanged'
+                    unchanged += 1
+                else:
+                    result['status'] = 'changed'
+                    changed += 1
+            elif algorithm == 'rs' and 'rs_encoded_hex' in entry:
+                actual_enc = rs_encode(data, nsym)
+                actual = actual_enc.hex()
+                expected = entry['rs_encoded_hex']
+                result['expected'] = expected[:20] + '...'
+                result['actual'] = actual[:20] + '...'
+                if actual == expected:
+                    result['status'] = 'unchanged'
+                    unchanged += 1
+                else:
+                    result['status'] = 'changed'
+                    changed += 1
+            else:
+                result['status'] = 'skipped'
+                result['error'] = 'Algorithm mismatch'
+        except Exception as e:
+            result['status'] = 'error'
+            result['error'] = str(e)
+
+        results.append(result)
+
+    for rel in sorted(current_files):
+        if rel not in existing_paths:
+            results.append({
+                'path': rel,
+                'status': 'added',
+                'expected': '',
+                'actual': '',
+            })
+            added += 1
+
+    summary = {
+        'total': len(results),
+        'unchanged': unchanged,
+        'changed': changed,
+        'missing': missing,
+        'added': added,
+    }
+
+    if fmt == 'json':
+        _output_result({'summary': summary, 'results': results}, 'json', out_path)
+    elif fmt == 'csv':
+        fieldnames = ['path', 'status', 'expected', 'actual']
+        buf = io.StringIO()
+        writer = csv.DictWriter(buf, fieldnames=fieldnames, extrasaction='ignore')
+        writer.writeheader()
+        for r in results:
+            writer.writerow(r)
+        if out_path:
+            with open(out_path, 'w', encoding='utf-8', newline='') as f:
+                f.write(buf.getvalue())
+        else:
+            sys.stdout.write(buf.getvalue())
+    else:
+        print("=" * 60)
+        print("Manifest Verification")
+        print("=" * 60)
+        print("Algorithm:  {}".format(algorithm))
+        print("Base dir:   {}".format(base_dir))
+        print("Total:      {} files".format(summary['total']))
+        print("  Unchanged: {}".format(unchanged))
+        print("  Changed:   {}".format(changed))
+        print("  Missing:   {}".format(missing))
+        print("  Added:     {}".format(added))
+        print()
+        for r in results:
+            status = r['status']
+            if status == 'unchanged':
+                tag = '[OK]'
+            elif status == 'changed':
+                tag = '[CHANGED]'
+            elif status == 'missing':
+                tag = '[MISSING]'
+            elif status == 'added':
+                tag = '[ADDED]'
+            else:
+                tag = '[ERR]'
+            print("  {}  {}".format(tag, r['path']))
+            if status == 'changed':
+                print("         expected: {}".format(r['expected']))
+                print("         actual:   {}".format(r['actual']))
+
+    if changed > 0 or missing > 0:
+        sys.exit(2)
 
 
 def _add_io_args(parser):
@@ -546,7 +861,9 @@ Examples:
   python cli.py hamming decode --text <hex> --format binary --out recovered.bin
   python cli.py rs encode --text "Hello" --nsym 6 --format hex
   python cli.py rs decode --file encoded.bin --nsym 6 --erase-file erasures.txt --format json
-  python cli.py batch crc32 --dir data/ --format json --out results.json
+  python cli.py batch crc32 --dir data/ --output-dir out/ --format json
+  python cli.py manifest generate --dir data/ --algorithm crc32 --out manifest.json
+  python cli.py manifest verify --manifest manifest.json
         """
     )
 
@@ -598,10 +915,29 @@ Examples:
         p.add_argument('--files', nargs='*', default=[])
         p.add_argument('--dir', help='Directory to scan')
         p.add_argument('--recursive', action='store_true')
+        p.add_argument('--output-dir', help='Write encoded files to this dir (preserving relative paths)')
         p.add_argument('--format', choices=['text', 'json', 'csv'], default='text')
-        p.add_argument('--out', help='Output file')
+        p.add_argument('--out', help='Summary output file (json/csv)')
         if alg == 'rs':
             p.add_argument('--nsym', type=int, default=6)
+
+    p_man = sub.add_parser('manifest', help='Manifest generation and verification')
+    man_sub = p_man.add_subparsers(dest='man_action')
+    man_sub.required = True
+
+    p_mg = man_sub.add_parser('generate', help='Generate manifest from directory')
+    p_mg.add_argument('--dir', required=True, help='Directory to scan')
+    p_mg.add_argument('--algorithm', choices=['crc32', 'hamming', 'rs'], default='crc32',
+                      help='Algorithm to use (default: crc32)')
+    p_mg.add_argument('--recursive', action='store_true')
+    p_mg.add_argument('--format', choices=['json'], default='json')
+    p_mg.add_argument('--out', help='Manifest output file')
+    p_mg.add_argument('--nsym', type=int, default=6, help='RS nsym (only for rs algorithm)')
+
+    p_mv = man_sub.add_parser('verify', help='Verify files against manifest')
+    p_mv.add_argument('--manifest', required=True, help='Manifest file to verify against')
+    p_mv.add_argument('--format', choices=['text', 'json', 'csv'], default='text')
+    p_mv.add_argument('--out', help='Verification report output file')
 
     return parser
 
@@ -624,6 +960,11 @@ def main():
             cmd_rs_decode(args)
     elif args.command == 'batch':
         cmd_batch(args)
+    elif args.command == 'manifest':
+        if args.man_action == 'generate':
+            cmd_manifest_generate(args)
+        elif args.man_action == 'verify':
+            cmd_manifest_verify(args)
 
 
 if __name__ == '__main__':

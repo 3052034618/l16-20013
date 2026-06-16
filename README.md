@@ -2,7 +2,7 @@
 
 CRC32 | Hamming SEC-DED | Reed-Solomon
 
-Pipeline-ready CLI: stdin/stdout, `--format hex|binary|json`, batch mode with JSON/CSV export.
+Pipeline-ready CLI: stdin/stdout, `--format hex|binary|json`, batch with output directory, manifest verification.
 
 ## Project Structure
 
@@ -10,9 +10,9 @@ Pipeline-ready CLI: stdin/stdout, `--format hex|binary|json`, batch mode with JS
 ├── crc32.py            # CRC32: bitwise + table, both match zlib
 ├── hamming.py          # Hamming SEC-DED (1-bit correct / 2-bit detect)
 ├── reed_solomon.py     # Reed-Solomon (multi-symbol + erasure)
-├── cli.py              # CLI (stdin/pipe, --format, batch, JSON/CSV)
+├── cli.py              # CLI (stdin/pipe, --format, batch, manifest)
 ├── demo.py             # Interactive demo
-├── test_all.py         # 57 tests
+├── test_all.py         # 71 tests
 └── README.md
 ```
 
@@ -33,6 +33,8 @@ python demo.py
 | Hex string | `--hex 48656c6c6f` | Raw hex input |
 | File | `--file data.bin` | Binary read |
 | Stdin pipe | *(none needed)* | `echo -n "hello" \| python cli.py crc32` |
+
+For decode commands, stdin hex input is auto-detected — pipe `--format hex` output of encode directly into decode.
 
 ### Output Formats (unified `--format` flag)
 
@@ -77,21 +79,21 @@ python cli.py hamming encode --text "Hi"
 python cli.py hamming encode --text "Hi" --format hex
 # 0cc17240
 
-# JSON with metadata
+# JSON with metadata (includes output_file path if --out is given)
 python cli.py hamming encode --text "Hi" --format json
 
 # Pipe data in
 echo -n "Hi" | python cli.py hamming encode --format hex
 ```
 
-**Decode** (hex text/file → recovered data):
+**Decode** (hex from text arg / file / stdin → recovered data):
 
 ```bash
-# Decode with --text (pass hex directly from encode output)
+# Decode with --text (pass hex directly)
 python cli.py hamming decode --text 0cc17240 --format hex
 # 4869
 
-# Full round-trip with JSON
+# Full pipeline round-trip (encode hex → decode via stdin)
 python cli.py hamming encode --text "Test!" --format hex | \
   python cli.py hamming decode --format json
 # {"recovered_text": "Test!", "has_uncorrectable": false, ...}
@@ -102,7 +104,6 @@ python cli.py hamming decode --file hello.hex --out recovered.bin
 
 # Inject errors to test correction
 python cli.py hamming decode --text 0cc17240 --errors 5 --format json
-# {"has_uncorrectable": false, "errors": [{"error_type": "correctable", ...}]}
 ```
 
 ### 3. Reed-Solomon
@@ -117,27 +118,21 @@ python cli.py rs encode --file data.bin --nsym 8 --out data.rs8
 echo -n "AB" | python cli.py rs encode --nsym 4 --format hex
 ```
 
-**Decode with erasure file**:
+**Decode (auto-detects hex from stdin)**:
 
 ```bash
-# Create erasure positions file (one per line, # comments OK)
-echo "0\n3\n5" > erasures.txt
+# Pipeline: encode hex → decode
+python cli.py rs encode --text "payload" --nsym 4 --format hex | \
+  python cli.py rs decode --nsym 4 --format hex
+# 7061796c6f6164
 
+# Erasure file
 python cli.py rs decode --file data.rs6 --nsym 6 \
     --erase-file erasures.txt --out recovered.bin
 
-# Using --text to pass hex directly
-ENCODED=$(python cli.py rs encode --text "test" --nsym 4 --format hex)
-python cli.py rs decode --text "$ENCODED" --nsym 4 --format hex
-# 74657374  (= "test" in hex)
-```
-
-**Decode failure: no overwrite**:
-
-```bash
+# Decode failure: no overwrite
 python cli.py rs decode --file broken.bin --nsym 4 --out maybe.bin
 # [WARN] Decode failed, not writing maybe.bin
-# (file is NOT created)
 ```
 
 ### 4. Batch Mode
@@ -146,44 +141,103 @@ python cli.py rs decode --file broken.bin --nsym 4 --out maybe.bin
 # Multiple files → JSON
 python cli.py batch crc32 --files a.bin b.bin c.bin --format json
 
-# Directory scan → CSV (skips .json/.csv result files automatically)
+# Directory scan → CSV (skips .json/.csv result files auto)
 python cli.py batch crc32 --dir data/ --format csv --out results.csv
 
 # Recursive with RS
 python cli.py batch rs --dir files/ --recursive --nsym 6 --format json
+
+# Missing files are reported as failures, batch doesn't abort
+python cli.py batch crc32 --files good.bin missing.bin --format json
+# [ {"path": "good.bin", "success": true, ...},
+#   {"path": "missing.bin", "success": false, "error": "File not found", ...} ]
 ```
 
-**JSON output includes** per-file: `path` (relative), `algorithm`, `success`, `error`, `abspath`.
-
-```json
-[
-  {"path": "a.bin", "abspath": "/full/path/a.bin", "size": 1234,
-   "algorithm": "crc32", "success": true, "error": "", "crc32": "0x12345678"},
-  {"path": "corrupt.bin", "abspath": "/full/path/corrupt.bin", "size": 0,
-   "algorithm": "crc32", "success": false, "error": "Permission denied", "crc32": ""}
-]
-```
-
-**Failed files don't stop the batch** — they get `success: false` with `error` filled in.
-
-### Scripting Patterns
+**Output directory** — encode each file, preserve relative paths:
 
 ```bash
-# Chain encode → decode
+# data/a.bin       → out/a.bin.ham
+# data/sub/b.bin   → out/sub/b.bin.ham
+python cli.py batch hamming --dir data/ --recursive --output-dir out/ --format text
+
+# JSON/CSV records include output_file path for each source
+python cli.py batch rs --dir files/ --nsym 6 --output-dir rs_out/ --format json
+```
+
+Each batch record includes: `path`, `abspath`, `size`, `algorithm`, `success`, `error`, `output_file`.
+
+### 5. Manifest Mode (Checklist Verification)
+
+Generate a manifest from a directory, then verify later to detect changes, missing files, and new files.
+
+```bash
+# Generate CRC32 manifest for a directory
+python cli.py manifest generate --dir data/ --algorithm crc32 \
+    --recursive --out manifest.json
+
+# Verify files against the manifest
+python cli.py manifest verify --manifest manifest.json
+# ============================================================
+# Manifest Verification
+# ============================================================
+# Algorithm:  crc32
+# Base dir:   /path/to/data
+# Total:      12 files
+#   Unchanged: 10
+#   Changed:   1
+#   Missing:   0
+#   Added:     1
+#
+#   [OK]       file1.bin
+#   [CHANGED]  file2.bin
+#            expected: 0x12345678
+#            actual:   0xABCDEF01
+#   [MISSING]  old.bin
+#   [ADDED]    new.bin
+```
+
+**Exit codes** for `manifest verify`:
+- `0`: all files unchanged
+- `2`: files changed or missing (script-friendly)
+
+**Output formats**:
+
+```bash
+# JSON report with full details
+python cli.py manifest verify --manifest manifest.json --format json
+
+# CSV report
+python cli.py manifest verify --manifest manifest.json --format csv --out report.csv
+```
+
+**Supported algorithms**: `crc32`, `hamming`, `rs` (with `--nsym` for RS).
+
+### 6. Scripting Patterns
+
+```bash
+# Chain encode → decode with pipe
 HEX=$(python cli.py hamming encode --text "secret" --format hex)
 python cli.py hamming decode --text "$HEX" --format hex | xxd -r -p
 
-# CRC all files, filter with jq
-python cli.py batch crc32 --dir ./src --format json | \
-  jq '.[] | select(.crc32 == "0xDEADBEEF")'
+# Same with RS
+python cli.py rs encode --text "data" --nsym 6 --format hex | \
+  python cli.py rs decode --nsym 6 --format binary > recovered.bin
 
-# RS encode → corrupt → decode (erasure)
-python cli.py rs encode --text "payload" --nsym 6 --format hex > enc.hex
-python cli.py rs decode --text "$(cat enc.hex)" --nsym 6 --erase 0,3 --format hex
+# Batch-encode a directory, then verify manifest
+python cli.py manifest generate --dir ./src --algorithm crc32 --out src.json
+# ... later ...
+python cli.py manifest verify --manifest src.json || echo "Files changed!"
 
-# Get just the CRC value for a file
+# Filter manifest results with jq
+python cli.py manifest verify --manifest man.json --format json | \
+  jq '.results[] | select(.status == "changed") | .path'
+
+# Get just the CRC hex value for scripting
 python cli.py crc32 --file important.dat --format hex
-# Just prints: A1B2C3D4
+# A1B2C3D4
+
+# Verify integrity in CI
+python cli.py manifest verify --manifest build_manifest.json --format text
 ```
 
 ## Python API
@@ -255,3 +309,11 @@ Extended Hamming code adds an overall parity bit at position 0, raising minimum 
 ### Reed-Solomon
 
 Data as polynomial coefficients evaluated at multiple points in GF(2⁸). With 2t parity symbols, can correct t unknown errors. When error positions are known (erasures), each needs only 1 parity symbol, so pure erasures can correct nsym symbols: `2·t_unknown + e_erasure ≤ nsym`. On decode failure, the CLI does **not** write the output file, preventing data loss.
+
+### Manifest
+
+Generates a JSON checklist of all files in a directory with their algorithm-specific signatures. On verification, compares current files against the manifest and reports four categories:
+- **Unchanged**: file exists and signature matches
+- **Changed**: file exists but signature differs
+- **Missing**: file was in manifest but no longer exists
+- **Added**: file exists now but wasn't in manifest
