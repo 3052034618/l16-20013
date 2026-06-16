@@ -1,205 +1,257 @@
-# CRC 与纠错码工具库
+# CRC & ECC Toolkit
 
-CRC32 校验 | 扩展汉明码 (SEC-DED) | 里德-所罗门码
+CRC32 | Hamming SEC-DED | Reed-Solomon
 
-真正可用的命令行小工具：支持文本/十六进制/文件输入、编解码往返、多文件批处理、JSON/CSV 导出。
+Pipeline-ready CLI: stdin/stdout, `--format hex|binary|json`, batch mode with JSON/CSV export.
 
-## 项目结构
+## Project Structure
 
 ```
-├── crc32.py            # CRC32：逐位法 + 查表法，均与 zlib 标准一致
-├── hamming.py          # 扩展汉明码 SEC-DED（单比特纠错 + 双比特检测）
-├── reed_solomon.py     # 里德-所罗门码（多符号纠错 + 擦除支持）
-├── cli.py              # 命令行工具（文本/hex/文件、批处理、JSON/CSV）
-├── demo.py             # 交互式演示
-├── test_all.py         # 自动化测试（44 项）
+├── crc32.py            # CRC32: bitwise + table, both match zlib
+├── hamming.py          # Hamming SEC-DED (1-bit correct / 2-bit detect)
+├── reed_solomon.py     # Reed-Solomon (multi-symbol + erasure)
+├── cli.py              # CLI (stdin/pipe, --format, batch, JSON/CSV)
+├── demo.py             # Interactive demo
+├── test_all.py         # 57 tests
 └── README.md
 ```
 
-## 快速开始
+## Quick Start
 
 ```bash
-# 运行所有测试
 python -m pytest test_all.py -v
-
-# 运行完整演示
 python demo.py
 ```
 
-## 命令行用法
+## CLI Usage
 
-### 1. CRC32 —— 逐位法 vs 查表法对比（均与标准一致）
+### Input Sources (unified across all commands)
+
+| Source | Flag | Example |
+|--------|------|---------|
+| Text | `--text "hello"` | UTF-8 encoded |
+| Hex string | `--hex 48656c6c6f` | Raw hex input |
+| File | `--file data.bin` | Binary read |
+| Stdin pipe | *(none needed)* | `echo -n "hello" \| python cli.py crc32` |
+
+### Output Formats (unified `--format` flag)
+
+| Format | Description | Example |
+|--------|-------------|---------|
+| `text` | Human-readable (default) | `0xCBF43926` |
+| `hex` | Pure hex to stdout | `CBF43926` |
+| `binary` | Raw bytes to stdout | 4-byte big-endian |
+| `json` | Structured JSON | `{"algorithm":"crc32","crc32":"0xCBF43926",...}` |
+
+### 1. CRC32
 
 ```bash
+# Basic usage
 python cli.py crc32 --text "123456789"
-# 逐位法(朴素): 0xCBF43926   耗时 0.0187 ms
-# 查表法(标准): 0xCBF43926   耗时 0.0069 ms
-# 结果一致性: [OK] 完全一致
-# 查表加速比: 2.7x
-# 标准样例:   0xCBF43926  [OK] 匹配
-# zlib 对齐:   [OK] 与 Python zlib.crc32() 完全一致
 
-python cli.py crc32 --hex 48656c6c6f
-python cli.py crc32 --file data.bin
+# Pipeline: pipe data in, get hex out
+echo -n "123456789" | python cli.py crc32 --format hex
+# CBF43926
+
+# Structured JSON output (script-friendly)
+python cli.py crc32 --text "test" --format json
+# {"algorithm": "crc32", "crc32": "0xD87F7E0C", "consistent": true, ...}
+
+# Empty string returns 0x00000000
+python cli.py crc32 --text "" --format hex
+# 00000000
+
+# Binary output (4 bytes, big-endian)
+python cli.py crc32 --text "123456789" --format binary > crc.bin
 ```
 
-两种实现在所有输入（空数据、二进制、大文件）上都得到完全一致的结果。
+### 2. Hamming SEC-DED
 
-### 2. 扩展汉明码 SEC-DED
-
-**编码**（text/hex/file 三种输入）：
+**Encode** (text → hex for copy-paste back to decode):
 
 ```bash
-python cli.py hamming encode --text "Hi" --out hi.hex
-# 可直接复制到 decode 的十六进制:
-# 4488...
+# Human-readable
+python cli.py hamming encode --text "Hi"
 
-python cli.py hamming encode --hex 4869
-python cli.py hamming encode --file data.bin --out data.ham.hex
+# Pipeline-ready hex output
+python cli.py hamming encode --text "Hi" --format hex
+# 0cc17240
+
+# JSON with metadata
+python cli.py hamming encode --text "Hi" --format json
+
+# Pipe data in
+echo -n "Hi" | python cli.py hamming encode --format hex
 ```
 
-**解码**（hex 或 hex 文件输入，自动还原文本，成功时写二进制）：
+**Decode** (hex text/file → recovered data):
 
 ```bash
-python cli.py hamming decode --file hi.hex --out recovered.bin
-# 所有块: 无错误 [OK]
-# 恢复文本: 'Hi'
-# 已写入: recovered.bin
+# Decode with --text (pass hex directly from encode output)
+python cli.py hamming decode --text 0cc17240 --format hex
+# 4869
 
-python cli.py hamming decode --hex 4488 --errors 5,6
-# 块0: 双比特错误, 不可纠正 [X] (汉明码仅能纠正单比特错)
-# [WARN] 存在不可纠正错误，恢复数据可能不正确！
-# [WARN] 不写入 recovered.bin
+# Full round-trip with JSON
+python cli.py hamming encode --text "Test!" --format hex | \
+  python cli.py hamming decode --format json
+# {"recovered_text": "Test!", "has_uncorrectable": false, ...}
+
+# File-based round-trip
+python cli.py hamming encode --text "Hello" --out hello.hex
+python cli.py hamming decode --file hello.hex --out recovered.bin
+
+# Inject errors to test correction
+python cli.py hamming decode --text 0cc17240 --errors 5 --format json
+# {"has_uncorrectable": false, "errors": [{"error_type": "correctable", ...}]}
 ```
 
-### 3. 里德-所罗门码
+### 3. Reed-Solomon
 
-**编码**：
+**Encode**:
 
 ```bash
-python cli.py rs encode --text "Hello RS" --nsym 6 --out data.rs6
-python cli.py rs encode --file payload.bin --nsym 8 --out payload.rs8
+python cli.py rs encode --text "Hello RS" --nsym 6 --format hex
+python cli.py rs encode --file data.bin --nsym 8 --out data.rs8
+
+# Pipeline
+echo -n "AB" | python cli.py rs encode --nsym 4 --format hex
 ```
 
-**解码（带擦除文件）**：
+**Decode with erasure file**:
 
 ```bash
-# 已知丢失字节位置写入 erasures.txt（每行一个或逗号分隔，# 为注释）
+# Create erasure positions file (one per line, # comments OK)
+echo "0\n3\n5" > erasures.txt
+
 python cli.py rs decode --file data.rs6 --nsym 6 \
     --erase-file erasures.txt --out recovered.bin
-# 擦除位置: [0, 3, 5]
-# 状态:   发现错误并已纠正 [OK]
-# 已写入: recovered.bin
+
+# Using --text to pass hex directly
+ENCODED=$(python cli.py rs encode --text "test" --nsym 4 --format hex)
+python cli.py rs decode --text "$ENCODED" --nsym 4 --format hex
+# 74657374  (= "test" in hex)
 ```
 
-**超过纠错能力时不覆盖原文件**：
+**Decode failure: no overwrite**:
 
 ```bash
-python cli.py rs decode --file broken.rs4 --nsym 4 --out maybe.bin
-# 状态:   纠正失败 [X]
-# 原因:   未知错误数(3)超过纠正能力(2)...
-# [WARN] 纠正失败, 未写入 maybe.bin (为防止覆盖原)
+python cli.py rs decode --file broken.bin --nsym 4 --out maybe.bin
+# [WARN] Decode failed, not writing maybe.bin
+# (file is NOT created)
 ```
 
-### 4. 批处理模式 —— 多文件 / 目录，JSON / CSV 输出
+### 4. Batch Mode
 
 ```bash
-# 多个文件，CRC 结果输出为 JSON
-python cli.py batch crc32 \
-    --files a.bin b.bin c.bin \
-    --format json --out results.json
+# Multiple files → JSON
+python cli.py batch crc32 --files a.bin b.bin c.bin --format json
 
-# 整个目录，输出 CSV（可直接用 Excel 打开）
-python cli.py batch crc32 \
-    --dir data/ --recursive \
-    --format csv --out crc_summary.csv
+# Directory scan → CSV (skips .json/.csv result files automatically)
+python cli.py batch crc32 --dir data/ --format csv --out results.csv
 
-# RS 批处理：每个文件生成 RS 编码信息
-python cli.py batch rs --dir files/ --nsym 6 --format json
+# Recursive with RS
+python cli.py batch rs --dir files/ --recursive --nsym 6 --format json
 ```
 
-JSON 输出示例：
+**JSON output includes** per-file: `path` (relative), `algorithm`, `success`, `error`, `abspath`.
 
 ```json
 [
-  {"path": "files/a.bin", "size": 1234, "crc32": "0x12345678", "crc32_match_standard": true},
-  {"path": "files/b.bin", "size": 567,  "crc32": "0xABCDEF01", "crc32_match_standard": true}
+  {"path": "a.bin", "abspath": "/full/path/a.bin", "size": 1234,
+   "algorithm": "crc32", "success": true, "error": "", "crc32": "0x12345678"},
+  {"path": "corrupt.bin", "abspath": "/full/path/corrupt.bin", "size": 0,
+   "algorithm": "crc32", "success": false, "error": "Permission denied", "crc32": ""}
 ]
 ```
 
-## 编程接口
+**Failed files don't stop the batch** — they get `success: false` with `error` filled in.
 
-### CRC32（两种实现结果完全一致）
+### Scripting Patterns
+
+```bash
+# Chain encode → decode
+HEX=$(python cli.py hamming encode --text "secret" --format hex)
+python cli.py hamming decode --text "$HEX" --format hex | xxd -r -p
+
+# CRC all files, filter with jq
+python cli.py batch crc32 --dir ./src --format json | \
+  jq '.[] | select(.crc32 == "0xDEADBEEF")'
+
+# RS encode → corrupt → decode (erasure)
+python cli.py rs encode --text "payload" --nsym 6 --format hex > enc.hex
+python cli.py rs decode --text "$(cat enc.hex)" --nsym 6 --erase 0,3 --format hex
+
+# Get just the CRC value for a file
+python cli.py crc32 --file important.dat --format hex
+# Just prints: A1B2C3D4
+```
+
+## Python API
+
+### CRC32
 
 ```python
 from crc32 import crc32, crc32_naive, crc32_compare
 
-# 两种方式结果相同，均与 zlib 一致
 assert crc32(b"123456789") == 0xCBF43926
-assert crc32_naive(b"123456789") == 0xCBF43926
+assert crc32_naive(b"123456789") == 0xCBF43926  # same result, slower
 
-# 对比耗时
 cmp = crc32_compare(large_data)
-print(f"一致: {cmp['consistent']}, 加速: {cmp['speedup']:.1f}x")
+print(f"Consistent: {cmp['consistent']}, Speedup: {cmp['speedup']:.1f}x")
 ```
 
-### 扩展汉明码（支持可复制 hex 往返）
+### Hamming
 
 ```python
 from hamming import hamming_encode_bytes, hamming_decode_bytes
 from hamming import hamming_blocks_to_hex, hamming_hex_to_blocks
 
 blocks = hamming_encode_bytes(b"Hello")
-hex_str = hamming_blocks_to_hex(blocks)       # 可复制
-recovered = hamming_hex_to_blocks(hex_str)    # 从 hex 还原
-data, errors = hamming_decode_bytes(recovered)
+hex_str = hamming_blocks_to_hex(blocks)       # serializable
+restored = hamming_hex_to_blocks(hex_str)      # deserialize
+data, errors = hamming_decode_bytes(restored)
 # errors[i]['error_type']: 'none' | 'correctable' | 'double' | 'parity_bit'
 ```
 
-### 里德-所罗门码（支持擦除）
+### Reed-Solomon
 
 ```python
 from reed_solomon import rs_encode, rs_decode
 
 encoded = rs_encode(b"payload", nsym=6)
-
-# 纯纠错
-decoded, info = rs_decode(corrupted, nsym=6)
-
-# 带擦除位置（可多纠正一倍符号）
 decoded, info = rs_decode(corrupted, nsym=6, erase_pos=[0, 3, 5])
 
 if info['failed']:
-    print("失败:", info['failure_reason'])
+    print("Failed:", info['failure_reason'])
 else:
-    print("纠正位置:", info['error_positions'])
+    print("Corrected positions:", info['error_positions'])
 ```
 
-## 错误能力对比
+## Error Capability Comparison
 
-| 特性 | CRC32 | 扩展汉明码 | 里德-所罗门码 |
-|------|-------|-----------|-------------|
-| 类型 | 错误检测码 | SEC-DED 纠错码 | 多符号纠错码 |
-| 纠错 | 无 | 1 比特 | t 个符号 |
-| 检错 | 强 | 2 比特（明确区分单/双错） | 2t 个符号 |
-| 汉明距离 | — | 4 | 2t+1 |
-| 冗余 | 固定 32 位 | 5 位/字节 | 2t 字节 |
-| 擦除支持 | — | — | ✅ 纯擦除可纠正 nsym 个 |
-| 标准 | IEEE 802.3 | ECC 内存 | CD/DVD/QR 码 |
+| Feature | CRC32 | Hamming SEC-DED | Reed-Solomon |
+|---------|-------|-----------------|--------------|
+| Type | Detection | Correction | Correction |
+| Correct | — | 1 bit | t symbols |
+| Detect | Strong | 2 bits (distinct from 1-bit) | 2t symbols |
+| Distance | — | 4 | 2t+1 |
+| Overhead | Fixed 32 bits | 5 bits/byte | 2t bytes |
+| Erasure | — | — | nsym symbols (pure erasure) |
+| Standard | IEEE 802.3 | ECC RAM | CD/DVD/QR |
 
-## 原理说明
+## Algorithm Notes
 
 ### CRC32
 
-将数据视为多项式系数，用生成多项式 `0x04C11DB7`（反射形式 `0xEDB88320`）做模 2 除法，余数即为 32 位校验值。逐位法和查表法均使用**反射多项式**，因此结果完全一致，也与 zlib/ZIP/PNG 等通用工具对齐。查表法预计算 256 个字节对应的 CRC，每次处理一个字节，加速约 8 倍。
+Data as polynomial coefficients, divided by generator `0x04C11DB7` (reflected: `0xEDB88320`) in GF(2). Both bitwise and table implementations use the reflected polynomial, so results match zlib/ZIP/PNG exactly. Table lookup precomputes 256 byte-CRCs, processing one byte at a time (~8x speedup).
 
-### 扩展汉明码 SEC-DED
+### Hamming SEC-DED
 
-在标准汉明码基础上增加位 0 的整体校验位，使最小距离从 3 提升到 4：
-- 整体校验 OK + 伴随式 = 0 → 无错
-- 整体校验 FAIL + 伴随式 ≠ 0 → 1 位错（可纠正）
-- 整体校验 OK + 伴随式 ≠ 0 → 2 位错（明确报告，**不会误纠**）
+Extended Hamming code adds an overall parity bit at position 0, raising minimum distance from 3 to 4:
+- Overall parity OK + syndrome = 0 → no error
+- Overall parity FAIL + syndrome ≠ 0 → 1-bit error (correctable)
+- Overall parity OK + syndrome ≠ 0 → 2-bit error (detected, **not mis-corrected**)
 
-### 里德-所罗门码
+### Reed-Solomon
 
-将数据视为多项式系数，在 GF(2⁸) 上多点求值产生冗余。2t 个校验符号可纠正 t 个未知错误。当知道错误位置（擦除）时，每个擦除只需 1 个校验符号，因此纯擦除可纠正 nsym 个符号，公式：`2·t_未知 + e_擦除 ≤ nsym`。纠正失败时命令行工具不会写入输出文件，防止覆盖原始数据。
+Data as polynomial coefficients evaluated at multiple points in GF(2⁸). With 2t parity symbols, can correct t unknown errors. When error positions are known (erasures), each needs only 1 parity symbol, so pure erasures can correct nsym symbols: `2·t_unknown + e_erasure ≤ nsym`. On decode failure, the CLI does **not** write the output file, preventing data loss.

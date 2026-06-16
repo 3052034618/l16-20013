@@ -1,13 +1,17 @@
 """
 CRC 与纠错码工具库 - 命令行入口
 
+管道风格: 所有命令均可从 stdin 读入、输出到 stdout。
+用 --format 控制输出: text(默认) / hex / binary / json
+
 用法:
-  python cli.py crc32   --text "hello" | --hex "48656c6c6f" | --file data.bin
-  python cli.py hamming encode --text "Hi"
-  python cli.py hamming decode --hex <encoded_hex>
-  python cli.py rs encode --text "Hello" --nsym 6 --out encoded.bin
+  echo -n "hello" | python cli.py crc32
+  python cli.py crc32 --text "123456789" --format json
+  python cli.py hamming encode --text "Hi" --format hex
+  python cli.py hamming decode --text <hex_string>
+  python cli.py rs encode --text "Hello" --nsym 6 --format binary --out encoded.bin
   python cli.py rs decode --file encoded.bin --nsym 6 --erase-file erasures.txt --out recovered.bin
-  python cli.py batch crc32 --files a.bin b.bin --dir data/ --format json --out results.json
+  python cli.py batch crc32 --dir data/ --format json --out results.json
 """
 
 import argparse
@@ -15,8 +19,6 @@ import sys
 import os
 import json
 import csv
-import time
-import glob
 import io
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -29,26 +31,41 @@ from hamming import (
 from reed_solomon import rs_encode, rs_decode
 
 
-def _read_bytes(args):
+def _read_input_bytes(args, require_one=True):
     if getattr(args, 'file', None):
         with open(args.file, 'rb') as f:
             return f.read(), args.file
     if getattr(args, 'hex', None):
         return bytes.fromhex(args.hex), None
-    if getattr(args, 'text', None):
-        return args.text.encode('utf-8'), None
-    print("错误: 需要指定 --text, --hex 或 --file", file=sys.stderr)
-    sys.exit(1)
+    text_val = getattr(args, 'text', None)
+    if text_val is not None:
+        return text_val.encode('utf-8'), None
+    if not sys.stdin.isatty():
+        data = sys.stdin.buffer.read()
+        return data, '<stdin>'
+    if require_one:
+        print("Error: need --text, --hex, --file or pipe stdin", file=sys.stderr)
+        sys.exit(1)
+    return None, None
 
 
-def _require_encoded(args):
-    src_desc = None
+def _read_decode_bytes(args, as_hex=False):
     if getattr(args, 'file', None):
-        with open(args.file, 'rb') as f:
-            return f.read()
+        if as_hex:
+            with open(args.file, 'r', encoding='utf-8') as f:
+                return bytes.fromhex(f.read().strip()), args.file
+        else:
+            with open(args.file, 'rb') as f:
+                return f.read(), args.file
     if getattr(args, 'hex', None):
-        return bytes.fromhex(args.hex)
-    print("错误: 需要指定 --hex 或 --file 作为输入", file=sys.stderr)
+        return bytes.fromhex(args.hex), None
+    text_val = getattr(args, 'text', None)
+    if text_val is not None:
+        return bytes.fromhex(text_val), None
+    if not sys.stdin.isatty():
+        data = sys.stdin.buffer.read()
+        return data, '<stdin>'
+    print("Error: need --text, --hex, --file or pipe stdin", file=sys.stderr)
     sys.exit(1)
 
 
@@ -72,77 +89,133 @@ def _read_erase_positions(args):
     return positions
 
 
+def _get_format(args):
+    return getattr(args, 'format', 'text')
+
+
+def _output_result(payload, fmt, out_path, label='result'):
+    if fmt == 'hex':
+        if isinstance(payload, bytes):
+            text = payload.hex()
+        else:
+            text = str(payload)
+        if out_path:
+            with open(out_path, 'w', encoding='utf-8') as f:
+                f.write(text + '\n')
+        else:
+            sys.stdout.write(text + '\n')
+    elif fmt == 'binary':
+        if not isinstance(payload, bytes):
+            payload = str(payload).encode('utf-8')
+        if out_path:
+            with open(out_path, 'wb') as f:
+                f.write(payload)
+        else:
+            sys.stdout.buffer.write(payload)
+    elif fmt == 'json':
+        if isinstance(payload, dict):
+            text = json.dumps(payload, ensure_ascii=False, indent=2)
+        elif isinstance(payload, list):
+            text = json.dumps(payload, ensure_ascii=False, indent=2)
+        else:
+            text = json.dumps({'value': str(payload)}, ensure_ascii=False)
+        if out_path:
+            with open(out_path, 'w', encoding='utf-8') as f:
+                f.write(text + '\n')
+        else:
+            sys.stdout.write(text + '\n')
+    else:
+        sys.stdout.write(str(payload) + '\n')
+
+
 def cmd_crc32(args):
-    data, src = _read_bytes(args)
+    data, src = _read_input_bytes(args)
+    fmt = _get_format(args)
     cmp = crc32_compare(data)
+    val = cmp['fast_value']
 
-    print("=" * 55)
-    print("CRC32 校验结果")
-    print("=" * 55)
-    if src:
-        print(f"源文件: {src}")
-    print(f"输入长度: {len(data)} 字节")
-    print()
-
-    print(f"逐位法(朴素): 0x{cmp['naive_value']:08X}   耗时 {cmp['naive_ms']:.4f} ms")
-    print(f"查表法(标准): 0x{cmp['fast_value']:08X}   耗时 {cmp['fast_ms']:.4f} ms")
-    print(f"结果一致性: {'[OK] 完全一致' if cmp['consistent'] else '[X] 不一致'}")
-    if cmp['consistent']:
-        print(f"查表加速比: {cmp['speedup']:.1f}x")
-    print()
-
-    if data == b"123456789":
-        ok = cmp['fast_value'] == 0xCBF43926
-        print(f"标准样例:   0xCBF43926  {'[OK] 匹配' if ok else '[X] 不匹配'}")
-    import zlib
-    ok = cmp['fast_value'] == (zlib.crc32(data) & 0xFFFFFFFF)
-    print(f"zlib 对齐:   {'[OK] 与 Python zlib.crc32() 完全一致' if ok else '[X] 与 zlib 不同'}")
-
-    data_with_crc = crc32_append(data, cmp['fast_value'])
-    is_valid, extracted, actual, expected = crc32_verify(data_with_crc)
-    print(f"附加校验:   长度 {len(data_with_crc)} 字节, 验证 {'通过 [OK]' if is_valid else '失败 [X]'}")
+    if fmt == 'hex':
+        _output_result('{:08X}'.format(val), fmt, getattr(args, 'out', None))
+    elif fmt == 'binary':
+        _output_result(val.to_bytes(4, 'big'), fmt, getattr(args, 'out', None))
+    elif fmt == 'json':
+        result = {
+            'algorithm': 'crc32',
+            'input_bytes': len(data),
+            'crc32': '0x{:08X}'.format(val),
+            'crc32_int': val,
+            'naive_ms': round(cmp['naive_ms'], 4),
+            'fast_ms': round(cmp['fast_ms'], 4),
+            'consistent': cmp['consistent'],
+            'speedup': round(cmp['speedup'], 1),
+            'source': src or '',
+        }
+        _output_result(result, fmt, getattr(args, 'out', None))
+    else:
+        print("=" * 55)
+        print("CRC32 Check Result")
+        print("=" * 55)
+        if src:
+            print("Source:     {}".format(src))
+        print("Input size: {} bytes".format(len(data)))
+        print()
+        print("Bitwise:    0x{:08X}   {:.4f} ms".format(cmp['naive_value'], cmp['naive_ms']))
+        print("Table:      0x{:08X}   {:.4f} ms".format(cmp['fast_value'], cmp['fast_ms']))
+        print("Consistent: {}".format('[OK]' if cmp['consistent'] else '[X]'))
+        if cmp['consistent']:
+            print("Speedup:    {:.1f}x".format(cmp['speedup']))
+        print()
+        import zlib
+        ok = val == (zlib.crc32(data) & 0xFFFFFFFF)
+        print("zlib align: {}".format('[OK]' if ok else '[X]'))
 
 
 def cmd_hamming_encode(args):
-    data, src = _read_bytes(args)
+    data, src = _read_input_bytes(args)
+    fmt = _get_format(args)
     blocks = hamming_encode_bytes(data)
     hex_str = hamming_blocks_to_hex(blocks)
 
-    print("=" * 55)
-    print("汉明码 SEC-DED 编码结果")
-    print("=" * 55)
-    if src:
-        print(f"源文件:  {src}")
-    print(f"输入:      {data!r}")
-    print(f"输入长度: {len(data)} 字节")
-    print(f"编码块数: {len(blocks)} 块, 每块 {BLOCK_BITS} 位")
-    print()
-    for i, blk in enumerate(blocks[:8]):
-        print(f"  块{i:2d}: {''.join(str(b) for b in blk)}")
-    if len(blocks) > 8:
-        print(f"  ... (其余 {len(blocks) - 8} 个块省略 ...")
-    print()
-    print("=== 可直接复制到 decode 的十六进制:")
-    print(hex_str)
+    if fmt == 'hex':
+        _output_result(hex_str, fmt, getattr(args, 'out', None))
+    elif fmt == 'binary':
+        _output_result(bytes.fromhex(hex_str), fmt, getattr(args, 'out', None))
+    elif fmt == 'json':
+        result = {
+            'algorithm': 'hamming_encode',
+            'input_bytes': len(data),
+            'blocks': len(blocks),
+            'block_bits': BLOCK_BITS,
+            'encoded_hex': hex_str,
+            'source': src or '',
+        }
+        _output_result(result, fmt, getattr(args, 'out', None))
+    else:
+        print("=" * 55)
+        print("Hamming SEC-DED Encode")
+        print("=" * 55)
+        if src:
+            print("Source:     {}".format(src))
+        print("Input:      {} bytes".format(len(data)))
+        print("Blocks:     {} ({} bits each)".format(len(blocks), BLOCK_BITS))
+        print()
+        for i, blk in enumerate(blocks[:8]):
+            print("  Blk {:2d}: {}".format(i, ''.join(str(b) for b in blk)))
+        if len(blocks) > 8:
+            print("  ... {} more blocks".format(len(blocks) - 8))
+        print()
+        print("=== Copy-to-decode hex:")
+        print(hex_str)
 
-    if getattr(args, 'out', None):
-        with open(args.out, 'w', encoding='utf-8') as f:
-            f.write(hex_str + "\n")
-        print(f"\n已写入: {args.out}")
+        if getattr(args, 'out', None):
+            with open(args.out, 'w', encoding='utf-8') as f:
+                f.write(hex_str + '\n')
+            print("\nWrote: {}".format(args.out))
 
 
 def cmd_hamming_decode(args):
-    if getattr(args, 'hex', None):
-        blocks = hamming_hex_to_blocks(args.hex)
-        src_desc = "--hex"
-    elif getattr(args, 'file', None):
-        with open(args.file, 'r', encoding='utf-8') as f:
-            content = f.read().strip()
-        blocks = hamming_hex_to_blocks(content)
-        src_desc = args.file
-    else:
-        print("错误: decode 需要 --hex 或 --file", file=sys.stderr)
-        sys.exit(1)
+    raw, src = _read_decode_bytes(args, as_hex=True)
+    blocks = hamming_hex_to_blocks(raw.hex())
 
     if getattr(args, 'errors', None):
         for pos_str in args.errors.split(','):
@@ -153,82 +226,110 @@ def cmd_hamming_decode(args):
                 flip_bit(blocks[bidx], bpos)
 
     decoded, errors = hamming_decode_bytes(blocks)
+    fmt = _get_format(args)
+    has_bad = any(e['error_type'] == 'double' for e in errors)
 
-    print("=" * 55)
-    print("汉明码 SEC-DED 解码结果")
-    print("=" * 55)
-    print(f"解码块数: {len(blocks)}")
-    has_bad = False
-    for err in errors:
-        t = err['error_type']
-        if t == 'none':
-            continue
-        if t == 'correctable':
-            print(f"  块{err['block']}: 单比特错误 位置 {err['error_pos']}, 已纠正 [OK]")
-        elif t == 'double':
-            print(f"  块{err['block']}: 双比特错误, 不可纠正 [X] (汉明码仅能纠正单比特错)")
-            has_bad = True
-        elif t == 'parity_bit':
-            print(f"  块{err['block']}: 整体校验位错, 已纠正 [OK]")
-    if not any(e['error_type'] != 'none' for e in errors):
-        print("  所有块: 无错误 [OK]")
-    print()
-
-    try:
-        text = decoded.decode('utf-8')
-        print(f"恢复文本: {text!r}")
-    except UnicodeDecodeError:
-        print(f"恢复字节(hex): {decoded.hex()}")
-        text = None
-
-    if has_bad:
-        print("[WARN] 存在不可纠正错误，恢复数据可能不正确！")
-
-    if getattr(args, 'out', None):
+    if fmt == 'hex':
+        _output_result(decoded.hex(), fmt, getattr(args, 'out', None))
+    elif fmt == 'binary':
         if has_bad:
-            print(f"[WARN] 不写入 {args.out}")
+            print("[WARN] Uncorrectable errors, not writing binary", file=sys.stderr)
         else:
-            with open(args.out, 'wb') as f:
-                f.write(decoded)
-            print(f"已写入: {args.out}")
+            _output_result(decoded, fmt, getattr(args, 'out', None))
+    elif fmt == 'json':
+        result = {
+            'algorithm': 'hamming_decode',
+            'input_bytes': len(raw),
+            'blocks': len(blocks),
+            'has_uncorrectable': has_bad,
+            'recovered_hex': decoded.hex(),
+            'errors': errors,
+            'source': src or '',
+        }
+        try:
+            result['recovered_text'] = decoded.decode('utf-8')
+        except UnicodeDecodeError:
+            pass
+        _output_result(result, fmt, getattr(args, 'out', None))
+    else:
+        print("=" * 55)
+        print("Hamming SEC-DED Decode")
+        print("=" * 55)
+        print("Blocks: {}".format(len(blocks)))
+        for err in errors:
+            t = err['error_type']
+            if t == 'none':
+                continue
+            if t == 'correctable':
+                print("  Blk {}: 1-bit error pos {}, corrected [OK]".format(err['block'], err['error_pos']))
+            elif t == 'double':
+                print("  Blk {}: 2-bit error, uncorrectable [X]".format(err['block']))
+            elif t == 'parity_bit':
+                print("  Blk {}: parity bit error, corrected [OK]".format(err['block']))
+        if not any(e['error_type'] != 'none' for e in errors):
+            print("  All blocks: no errors [OK]")
+        print()
+
+        try:
+            text = decoded.decode('utf-8')
+            print("Recovered text: {!r}".format(text))
+        except UnicodeDecodeError:
+            print("Recovered hex: {}".format(decoded.hex()))
+
+        if has_bad:
+            print("[WARN] Uncorrectable errors present!")
+
+        if getattr(args, 'out', None):
+            if has_bad:
+                print("[WARN] Not writing {} (uncorrectable errors)".format(args.out))
+            else:
+                with open(args.out, 'wb') as f:
+                    f.write(decoded)
+                print("Wrote: {}".format(args.out))
 
 
 def cmd_rs_encode(args):
-    data, src = _read_bytes(args)
+    data, src = _read_input_bytes(args)
+    fmt = _get_format(args)
     nsym = args.nsym
     encoded = rs_encode(data, nsym)
 
-    print("=" * 55)
-    print("里德-所罗门编码结果")
-    print("=" * 55)
-    if src:
-        print(f"源文件: {src}")
-    print(f"输入长度: {len(data)} 字节")
-    print(f"校验符号: {nsym} (可纠正 {nsym//2} 个未知错误 / {nsym} 个擦除")
-    print(f"编码长度: {len(encoded)} 字节")
-    print(f"编码(hex): {encoded.hex()}")
-    print(f"数据部分:  {encoded[:len(data)].hex()}")
-    print(f"校验部分:  {encoded[len(data):].hex()}")
+    if fmt == 'hex':
+        _output_result(encoded.hex(), fmt, getattr(args, 'out', None))
+    elif fmt == 'binary':
+        _output_result(encoded, fmt, getattr(args, 'out', None))
+    elif fmt == 'json':
+        result = {
+            'algorithm': 'rs_encode',
+            'input_bytes': len(data),
+            'nsym': nsym,
+            'encoded_hex': encoded.hex(),
+            'encoded_size': len(encoded),
+            'data_hex': encoded[:len(data)].hex(),
+            'ecc_hex': encoded[len(data):].hex(),
+            'source': src or '',
+        }
+        _output_result(result, fmt, getattr(args, 'out', None))
+    else:
+        print("=" * 55)
+        print("Reed-Solomon Encode")
+        print("=" * 55)
+        if src:
+            print("Source:     {}".format(src))
+        print("Input:      {} bytes".format(len(data)))
+        print("NSym:       {} (correct {} errors / {} erasures)".format(nsym, nsym // 2, nsym))
+        print("Encoded:    {} bytes".format(len(encoded)))
+        print("Hex:        {}".format(encoded.hex()))
 
-    if getattr(args, 'out', None):
-        with open(args.out, 'wb') as f:
-            f.write(encoded)
-        print(f"\n已写入二进制: {args.out}")
+        if getattr(args, 'out', None):
+            with open(args.out, 'wb') as f:
+                f.write(encoded)
+            print("\nWrote: {}".format(args.out))
 
 
 def cmd_rs_decode(args):
-    src = None
-    if getattr(args, 'hex', None):
-        encoded = bytes.fromhex(args.hex)
-        src_desc = "--hex"
-    elif getattr(args, 'file', None):
-        with open(args.file, 'rb') as f:
-            encoded = f.read()
-        src_desc = args.file
-    else:
-        print("错误: 需要 --hex 或 --file", file=sys.stderr)
-        sys.exit(1)
-
+    encoded, src = _read_decode_bytes(args, as_hex=False)
+    fmt = _get_format(args)
     nsym = args.nsym
     erase_pos = _read_erase_positions(args)
 
@@ -242,109 +343,164 @@ def cmd_rs_decode(args):
 
     decoded, info = rs_decode(encoded, nsym, erase_pos=erase_pos)
 
-    print("=" * 55)
-    print("里德-所罗门解码结果")
-    print("=" * 55)
-    if src_desc:
-        print(f"源: {src_desc}")
-    print(f"输入长度: {len(encoded)} 字节, nsym={nsym}")
-    if erase_pos:
-        print(f"擦除位置: {erase_pos}")
-    print()
-
-    if not info['has_error']:
-        print("状态:   校验通过, 无错误 [OK]")
-    elif not info['failed']:
-        print("状态:   发现错误并已纠正 [OK]")
-        print(f"错误位置: {info['error_positions']}")
-        vals = ['0x{:02x}'.format(v) for v in info['error_values']]
-        print(f"错误值:   {vals}")
-    else:
-        print("状态:   纠正失败 [X]")
-        print(f"原因:   {info['failure_reason']}")
-        if info['error_positions']:
-            print(f"检测位置: {info['error_positions']}")
-
-    print()
-    try:
-        text = decoded.decode('utf-8')
-        print(f"恢复文本: {text!r}")
-    except UnicodeDecodeError:
-        print(f"恢复字节(hex): {decoded.hex()}")
-
-    if getattr(args, 'out', None):
+    if fmt == 'hex':
+        _output_result(decoded.hex(), fmt, getattr(args, 'out', None))
+    elif fmt == 'binary':
         if info['failed']:
-            print(f"\n[WARN] 纠正失败, 未写入 {args.out} (为防止覆盖原)")
+            print("[WARN] Decode failed, not writing binary", file=sys.stderr)
         else:
-            with open(args.out, 'wb') as f:
-                f.write(decoded)
-            print(f"\n已写入: {args.out}")
-            if src:
-                print(f"原始数据恢复成功, 未修改原始文件")
+            _output_result(decoded, fmt, getattr(args, 'out', None))
+    elif fmt == 'json':
+        result = {
+            'algorithm': 'rs_decode',
+            'input_bytes': len(encoded),
+            'nsym': nsym,
+            'erase_positions': erase_pos,
+            'has_error': info['has_error'],
+            'failed': info['failed'],
+            'error_positions': info['error_positions'],
+            'error_values': info['error_values'],
+            'failure_reason': info['failure_reason'],
+            'recovered_hex': decoded.hex(),
+            'source': src or '',
+        }
+        try:
+            result['recovered_text'] = decoded.decode('utf-8')
+        except UnicodeDecodeError:
+            pass
+        _output_result(result, fmt, getattr(args, 'out', None))
+    else:
+        print("=" * 55)
+        print("Reed-Solomon Decode")
+        print("=" * 55)
+        if src:
+            print("Source:     {}".format(src))
+        print("Input:      {} bytes, nsym={}".format(len(encoded), nsym))
+        if erase_pos:
+            print("Erasures:   {}".format(erase_pos))
+        print()
+
+        if not info['has_error']:
+            print("Status:     No errors [OK]")
+        elif not info['failed']:
+            print("Status:     Corrected [OK]")
+            print("Positions:  {}".format(info['error_positions']))
+        else:
+            print("Status:     Failed [X]")
+            print("Reason:     {}".format(info['failure_reason']))
+            if info['error_positions']:
+                print("Detected:   {}".format(info['error_positions']))
+
+        print()
+        try:
+            text = decoded.decode('utf-8')
+            print("Recovered text: {!r}".format(text))
+        except UnicodeDecodeError:
+            print("Recovered hex: {}".format(decoded.hex()))
+
+        if getattr(args, 'out', None):
+            if info['failed']:
+                print("\n[WARN] Decode failed, not writing {}".format(args.out))
+            else:
+                with open(args.out, 'wb') as f:
+                    f.write(decoded)
+                print("\nWrote: {}".format(args.out))
 
 
 def _collect_files(args):
+    base_dir = getattr(args, 'dir', None)
+    out_path = getattr(args, 'out', None)
+    skip_exts = {'.json', '.csv'}
     files = []
-    if getattr(args, 'files', None):
-        files.extend(args.files)
-    if getattr(args, 'dir', None):
-        if os.path.isdir(args.dir):
-            for root, _, names in os.walk(args.dir):
-                for n in names:
-                    if not getattr(args, 'recursive', False) and root != args.dir:
-                        continue
-                    files.append(os.path.join(root, n))
-    result = []
-    for p in files:
+    explicit = getattr(args, 'files', None) or []
+
+    for p in explicit:
         if os.path.isfile(p):
-            result.append(p)
-    return sorted(set(result))
+            files.append(os.path.abspath(p))
+
+    if base_dir and os.path.isdir(base_dir):
+        base_dir = os.path.abspath(base_dir)
+        for root, _, names in os.walk(base_dir):
+            if not getattr(args, 'recursive', False) and root != base_dir:
+                continue
+            for n in names:
+                full = os.path.join(root, n)
+                if out_path and os.path.abspath(full) == os.path.abspath(out_path):
+                    continue
+                _, ext = os.path.splitext(n)
+                if ext.lower() in skip_exts:
+                    continue
+                files.append(full)
+
+    files = sorted(set(files))
+    base = base_dir or os.getcwd()
+    return files, base
 
 
 def cmd_batch(args):
-    files = _collect_files(args)
+    files, base = _collect_files(args)
     if not files:
-        print("错误: 未找到任何文件", file=sys.stderr)
+        print("Error: no files found", file=sys.stderr)
         sys.exit(1)
 
     algorithm = args.algorithm
     nsym = getattr(args, 'nsym', 6)
-    results = []
-
-    for path in files:
-        with open(path, 'rb') as f:
-            data = f.read()
-        entry = {'path': path, 'size': len(data)}
-        if algorithm == 'crc32':
-            cmp = crc32_compare(data)
-            entry['crc32'] = f"0x{cmp['fast_value']:08X}"
-            entry['crc32_match_standard'] = cmp['consistent']
-        elif algorithm == 'hamming':
-            blocks = hamming_encode_bytes(data)
-            entry['hamming_blocks'] = len(blocks)
-            entry['hamming_hex_length'] = len(hamming_blocks_to_hex(blocks))
-        elif algorithm == 'rs':
-            enc = rs_encode(data, nsym)
-            entry['rs_nsym'] = nsym
-            entry['rs_encoded_hex'] = enc.hex()
-            entry['rs_encoded_size'] = len(enc)
-        results.append(entry)
-
     fmt = getattr(args, 'format', 'text')
     out_path = getattr(args, 'out', None)
+    results = []
+
+    for abspath in files:
+        try:
+            relpath = os.path.relpath(abspath, base)
+        except ValueError:
+            relpath = abspath
+        entry = {
+            'path': relpath,
+            'abspath': abspath,
+            'size': 0,
+            'algorithm': algorithm,
+            'success': False,
+            'error': '',
+            'output_file': '',
+        }
+        try:
+            with open(abspath, 'rb') as f:
+                data = f.read()
+            entry['size'] = len(data)
+
+            if algorithm == 'crc32':
+                val = crc32(data)
+                entry['crc32'] = '0x{:08X}'.format(val)
+                entry['success'] = True
+            elif algorithm == 'hamming':
+                blocks = hamming_encode_bytes(data)
+                hex_str = hamming_blocks_to_hex(blocks)
+                entry['hamming_blocks'] = len(blocks)
+                entry['hamming_hex'] = hex_str
+                entry['success'] = True
+            elif algorithm == 'rs':
+                enc = rs_encode(data, nsym)
+                entry['rs_nsym'] = nsym
+                entry['rs_encoded_hex'] = enc.hex()
+                entry['rs_encoded_size'] = len(enc)
+                entry['success'] = True
+        except Exception as e:
+            entry['error'] = str(e)
+
+        results.append(entry)
 
     if fmt == 'json':
-        blob = json.dumps(results, ensure_ascii=False, indent=2)
-        if out_path:
-            with open(out_path, 'w', encoding='utf-8') as f:
-                f.write(blob)
-            print(f"已写入 JSON: {out_path}")
-        else:
-            print(blob)
+        _output_result(results, 'json', out_path)
     elif fmt == 'csv':
-        fieldnames = list(results[0].keys()) if results else []
+        fieldnames = []
+        if results:
+            fieldnames = list(results[0].keys())
+            for r in results:
+                for k in r:
+                    if k not in fieldnames:
+                        fieldnames.append(k)
         buf = io.StringIO()
-        writer = csv.DictWriter(buf, fieldnames=fieldnames)
+        writer = csv.DictWriter(buf, fieldnames=fieldnames, extrasaction='ignore')
         writer.writeheader()
         for r in results:
             writer.writerow(r)
@@ -352,90 +508,98 @@ def cmd_batch(args):
         if out_path:
             with open(out_path, 'w', encoding='utf-8', newline='') as f:
                 f.write(csv_text)
-            print(f"已写入 CSV: {out_path}")
         else:
-            print(csv_text)
+            sys.stdout.write(csv_text)
     else:
         for r in results:
-            print(f"{r['path']:<40s} size={r['size']:<6d}", end='')
-            if algorithm == 'crc32':
-                print(f" crc32={r['crc32']}")
-            elif algorithm == 'hamming':
-                print(f" blocks={r['hamming_blocks']}")
-            elif algorithm == 'rs':
-                print(f" nsym={r['rs_nsym']} encoded_size={r['rs_encoded_size']}")
+            tag = '[OK]' if r['success'] else '[FAIL]'
+            line = "{} {:6d}B {}".format(r['path'], r['size'], tag)
+            if algorithm == 'crc32' and r['success']:
+                line += " crc32={}".format(r['crc32'])
+            elif algorithm == 'hamming' and r['success']:
+                line += " blocks={}".format(r['hamming_blocks'])
+            elif algorithm == 'rs' and r['success']:
+                line += " nsym={} size={}".format(r['rs_nsym'], r['rs_encoded_size'])
+            if r['error']:
+                line += " err={}".format(r['error'])
+            print(line)
+
+
+def _add_io_args(parser):
+    parser.add_argument('--text', nargs='?', const='', default=None, help='Text input (UTF-8)')
+    parser.add_argument('--hex', help='Hex string input')
+    parser.add_argument('--file', help='File input')
+    parser.add_argument('--format', choices=['text', 'hex', 'binary', 'json'], default='text',
+                        help='Output format (default: text)')
+    parser.add_argument('--out', help='Output file path')
 
 
 def build_parser():
     parser = argparse.ArgumentParser(
-        description='CRC 与纠错码工具库 - 命令行',
+        description='CRC & ECC Toolkit - pipeline-ready CLI',
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
-示例:
-  python cli.py crc32 --text "123456789
-  python cli.py hamming encode --text "Hi" --out hi.hex
-  python cli.py hamming decode --file hi.hex --out recovered.bin
-  python cli.py rs encode --file data.bin --nsym 6 --out data.rs6
-  python cli.py rs decode --file data.rs6 --nsym 6 --erase-file erasures.txt --out fixed.bin
-  python cli.py batch crc32 --files a.bin b.bin --format json --out result.json
-  python cli.py batch rs --dir files/ --recursive --format csv --out rs_summary.csv
+Examples:
+  echo -n "hello" | python cli.py crc32
+  python cli.py crc32 --text "123456789" --format json
+  python cli.py hamming encode --text "Hi" --format hex
+  python cli.py hamming decode --text <hex> --format binary --out recovered.bin
+  python cli.py rs encode --text "Hello" --nsym 6 --format hex
+  python cli.py rs decode --file encoded.bin --nsym 6 --erase-file erasures.txt --format json
+  python cli.py batch crc32 --dir data/ --format json --out results.json
         """
     )
 
-    sub = parser.add_subparsers(dest='command', help='子命令')
+    sub = parser.add_subparsers(dest='command', help='Command')
     sub.required = True
 
-    p_crc = sub.add_parser('crc32', help='CRC32 校验（含逐位法 vs 查表法对比')
-    p_crc.add_argument('--text')
-    p_crc.add_argument('--hex')
-    p_crc.add_argument('--file')
+    p_crc = sub.add_parser('crc32', help='CRC32 checksum')
+    _add_io_args(p_crc)
 
-    p_ham = sub.add_parser('hamming', help='汉明码编解码')
+    p_ham = sub.add_parser('hamming', help='Hamming SEC-DED encode/decode')
     ham_sub = p_ham.add_subparsers(dest='ham_action')
     ham_sub.required = True
 
-    p_he = ham_sub.add_parser('encode', help='编码')
-    p_he.add_argument('--text')
-    p_he.add_argument('--hex')
-    p_he.add_argument('--file')
-    p_he.add_argument('--out', help='输出文件（默认写十六进制文本）')
+    p_he = ham_sub.add_parser('encode', help='Encode')
+    _add_io_args(p_he)
 
-    p_hd = ham_sub.add_parser('decode', help='解码')
-    p_hd.add_argument('--hex', help='编码十六进制')
-    p_hd.add_argument('--file', help='编码文件（十六进制文本）')
-    p_hd.add_argument('--errors', help='注入错误比特位置，逗号分隔')
-    p_hd.add_argument('--out', help='输出文件（写入恢复的二进制')
+    p_hd = ham_sub.add_parser('decode', help='Decode')
+    p_hd.add_argument('--text', help='Encoded hex as text argument')
+    p_hd.add_argument('--hex', help='Encoded hex string')
+    p_hd.add_argument('--file', help='Encoded file (hex text for hamming)')
+    p_hd.add_argument('--errors', help='Inject bit errors (comma-separated positions)')
+    p_hd.add_argument('--format', choices=['text', 'hex', 'binary', 'json'], default='text')
+    p_hd.add_argument('--out', help='Output file (binary)')
 
-    p_rs = sub.add_parser('rs', help='里德-所罗门码编解码')
+    p_rs = sub.add_parser('rs', help='Reed-Solomon encode/decode')
     rs_sub = p_rs.add_subparsers(dest='rs_action')
     rs_sub.required = True
 
-    p_re = rs_sub.add_parser('encode', help='编码')
-    p_re.add_argument('--text')
-    p_re.add_argument('--hex')
-    p_re.add_argument('--file')
+    p_re = rs_sub.add_parser('encode', help='Encode')
+    _add_io_args(p_re)
     p_re.add_argument('--nsym', type=int, default=6)
-    p_re.add_argument('--out', help='输出二进制文件')
 
-    p_rd = rs_sub.add_parser('decode', help='解码')
-    p_rd.add_argument('--hex')
-    p_rd.add_argument('--file')
+    p_rd = rs_sub.add_parser('decode', help='Decode')
+    p_rd.add_argument('--text', help='Encoded hex as text argument')
+    p_rd.add_argument('--hex', help='Encoded hex string')
+    p_rd.add_argument('--file', help='Encoded binary file')
     p_rd.add_argument('--nsym', type=int, default=6)
-    p_rd.add_argument('--erase', help='擦除位置，逗号分隔')
-    p_rd.add_argument('--erase-file', help='擦除位置文件（每行一个或逗号分隔')
-    p_rd.add_argument('--errors', help='注入错误位置，逗号分隔')
-    p_rd.add_argument('--out', help='输出二进制恢复后的文件（失败时不写入')
+    p_rd.add_argument('--erase', help='Erasure positions (comma-separated)')
+    p_rd.add_argument('--erase-file', help='Erasure positions file')
+    p_rd.add_argument('--errors', help='Inject byte errors (comma-separated positions)')
+    p_rd.add_argument('--format', choices=['text', 'hex', 'binary', 'json'], default='text')
+    p_rd.add_argument('--out', help='Output file (binary, only on success)')
 
-    p_batch = sub.add_parser('batch', help='批处理模式（多文件 / 目录）')
+    p_batch = sub.add_parser('batch', help='Batch mode (multi-file / directory)')
     batch_sub = p_batch.add_subparsers(dest='algorithm')
     batch_sub.required = True
     for alg in ('crc32', 'hamming', 'rs'):
-        p = batch_sub.add_parser(alg, help=f'使用 {alg} 处理每个文件')
+        p = batch_sub.add_parser(alg, help='{} each file'.format(alg))
         p.add_argument('--files', nargs='*', default=[])
-        p.add_argument('--dir')
+        p.add_argument('--dir', help='Directory to scan')
         p.add_argument('--recursive', action='store_true')
         p.add_argument('--format', choices=['text', 'json', 'csv'], default='text')
-        p.add_argument('--out')
+        p.add_argument('--out', help='Output file')
         if alg == 'rs':
             p.add_argument('--nsym', type=int, default=6)
 
