@@ -82,34 +82,29 @@ def crc32(data: bytes) -> int:
     return crc ^ 0xFFFFFFFF
 
 
-def crc32_naive(data: bytes, polynomial: int = 0x04C11DB7, init_value: int = 0xFFFFFFFF) -> int:
+def crc32_naive(data: bytes) -> int:
     """
-    朴素 CRC32 实现（逐位计算，非标准正向多项式）- 保留用于教学对比
+    标准 CRC32 朴素实现（逐位计算，反射多项式）
 
-    直接模拟多项式除法：
-    - 将数据左移 32 位（相当于乘以 x^32）
-    - 逐位与多项式进行模 2 除法（异或）
-
-    注意：此函数使用正向多项式，结果与标准 CRC-32 不同。
-    标准结果请使用 crc32() 函数。
+    结果与 crc32() / zlib 完全一致，用于教学演示逐位计算过程。
+    逐字节处理，每字节内逐比特（从最低位到最高位）异或反射多项式。
+    crc32_naive(b"123456789") == 0xCBF43926
 
     Args:
         data: 输入字节数据
-        polynomial: CRC32 正向多项式
-        init_value: 初始值（预置）
 
     Returns:
-        32 位 CRC 值（正向多项式计算结果，非标准）
+        32 位 CRC 值（与标准一致）
     """
-    crc = init_value
+    crc = 0xFFFFFFFF
+    reflect_poly = 0xEDB88320
     for byte in data:
-        crc ^= byte << 24
+        crc ^= byte
         for _ in range(8):
-            if crc & 0x80000000:
-                crc = (crc << 1) ^ polynomial
+            if crc & 1:
+                crc = (crc >> 1) ^ reflect_poly
             else:
-                crc = crc << 1
-            crc &= 0xFFFFFFFF
+                crc >>= 1
     return crc ^ 0xFFFFFFFF
 
 
@@ -126,6 +121,36 @@ def crc32_fast(data: bytes) -> int:
         32 位 CRC 值（与标准一致）
     """
     return crc32(data)
+
+
+def crc32_compare(data: bytes) -> dict:
+    """
+    对比查表法和逐位法两种实现的结果与耗时
+
+    Args:
+        data: 输入字节数据
+
+    Returns:
+        字典包含 naive/fast 的值、耗时、一致性
+    """
+    import time
+
+    t0 = time.perf_counter()
+    v_naive = crc32_naive(data)
+    t_naive = time.perf_counter() - t0
+
+    t0 = time.perf_counter()
+    v_fast = crc32(data)
+    t_fast = time.perf_counter() - t0
+
+    return {
+        'naive_value': v_naive,
+        'naive_ms': t_naive * 1000,
+        'fast_value': v_fast,
+        'fast_ms': t_fast * 1000,
+        'consistent': v_naive == v_fast,
+        'speedup': t_naive / t_fast if t_fast > 0 else 0
+    }
 
 
 def crc32_append(data: bytes, crc_value: int) -> bytes:

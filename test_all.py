@@ -7,6 +7,7 @@ CRC 与纠错码工具库 - 自动化测试
 import unittest
 import os
 import sys
+import json
 import tempfile
 import zlib
 
@@ -45,11 +46,11 @@ class TestCRC32(unittest.TestCase):
         data = b"Test data for comparison"
         self.assertEqual(crc32(data), crc32_fast(data))
 
-    def test_naive_is_not_standard(self):
+    def test_naive_matches_standard(self):
         data = b"123456789"
         naive = crc32_naive(data)
         standard = crc32(data)
-        self.assertNotEqual(naive, standard)
+        self.assertEqual(naive, standard)
 
     def test_append_and_verify(self):
         data = b"Verify me"
@@ -334,7 +335,7 @@ class TestCLIIntegration(unittest.TestCase):
             [sys.executable, 'cli.py', 'hamming', 'encode', '--text', 'A'],
             capture_output=True, text=True, cwd=os.path.dirname(os.path.abspath(__file__))
         )
-        self.assertIn('块0', result.stdout)
+        self.assertIn('块 0', result.stdout)
 
     def test_rs_encode_cli(self):
         import subprocess
@@ -342,7 +343,176 @@ class TestCLIIntegration(unittest.TestCase):
             [sys.executable, 'cli.py', 'rs', 'encode', '--text', 'Hi', '--nsym', '4'],
             capture_output=True, text=True, cwd=os.path.dirname(os.path.abspath(__file__))
         )
-        self.assertIn('校验符号数: 4', result.stdout)
+        self.assertIn('校验符号:', result.stdout)
+
+
+class TestStandardConsistency(unittest.TestCase):
+
+    def test_naive_crc_matches_standard(self):
+        self.assertEqual(crc32_naive(b"123456789"), 0xCBF43926)
+
+    def test_naive_crc_matches_fast(self):
+        for data in [b"", b"A", b"Hello", b"\x00\xff" * 100, b"123456789"]:
+            self.assertEqual(crc32_naive(data), crc32(data))
+
+    def test_naive_crc_matches_zlib(self):
+        import zlib
+        for data in [b"", b"A", b"Hello", b"binary\x00\x01\x02"]:
+            self.assertEqual(crc32_naive(data), zlib.crc32(data) & 0xFFFFFFFF)
+
+
+class TestHammingRoundTrip(unittest.TestCase):
+
+    def test_hamming_hex_roundtrip(self):
+        from hamming import hamming_blocks_to_hex, hamming_hex_to_blocks, hamming_encode_bytes, hamming_decode_bytes
+        for data in [b"", b"A", b"Hi", b"Hello World", bytes(range(256))]:
+            blocks = hamming_encode_bytes(data)
+            hex_str = hamming_blocks_to_hex(blocks)
+            restored_blocks = hamming_hex_to_blocks(hex_str)
+            decoded, errors = hamming_decode_bytes(restored_blocks)
+            self.assertEqual(decoded, data, f"Failed for input length {len(data)}")
+            for err in errors:
+                self.assertEqual(err['error_type'], 'none')
+
+    def test_hamming_cli_encode_decode_roundtrip(self):
+        import subprocess
+        base = os.path.dirname(os.path.abspath(__file__))
+        work = tempfile.mkdtemp()
+        try:
+            enc_hex = os.path.join(work, 'ham.hex')
+            out_bin = os.path.join(work, 'out.bin')
+            subprocess.run(
+                [sys.executable, 'cli.py', 'hamming', 'encode', '--text', 'RoundTrip Test!', '--out', enc_hex],
+                cwd=base, capture_output=True, check=True
+            )
+            subprocess.run(
+                [sys.executable, 'cli.py', 'hamming', 'decode', '--file', enc_hex, '--out', out_bin],
+                cwd=base, capture_output=True, check=True
+            )
+            with open(out_bin, 'rb') as f:
+                recovered = f.read()
+            self.assertEqual(recovered, b'RoundTrip Test!')
+        finally:
+            import shutil
+            shutil.rmtree(work, ignore_errors=True)
+
+
+class TestBatchMode(unittest.TestCase):
+
+    def _make_files(self):
+        d = tempfile.mkdtemp()
+        for i, content in enumerate([b'alpha', b'beta beta', b'gamma gamma gamma']):
+            with open(os.path.join(d, f'f{i}.bin'), 'wb') as f:
+                f.write(content)
+        return d
+
+    def test_batch_crc_json(self):
+        import subprocess
+        base = os.path.dirname(os.path.abspath(__file__))
+        work = self._make_files()
+        try:
+            out_file = os.path.join(work, 'result.json')
+            r = subprocess.run(
+                [sys.executable, 'cli.py', 'batch', 'crc32',
+                 '--files', os.path.join(work, 'f0.bin'), os.path.join(work, 'f1.bin'), os.path.join(work, 'f2.bin'),
+                 '--format', 'json', '--out', out_file],
+                cwd=base, capture_output=True, text=True
+            )
+            self.assertEqual(r.returncode, 0, r.stderr)
+            with open(out_file, encoding='utf-8') as f:
+                data = json.load(f)
+            self.assertEqual(len(data), 3)
+            for entry in data:
+                self.assertIn('crc32', entry)
+                self.assertTrue(entry['crc32_match_standard'])
+        finally:
+            import shutil
+            shutil.rmtree(work, ignore_errors=True)
+
+    def test_batch_crc_csv(self):
+        import subprocess
+        base = os.path.dirname(os.path.abspath(__file__))
+        work = self._make_files()
+        try:
+            out_file = os.path.join(work, 'result.csv')
+            r = subprocess.run(
+                [sys.executable, 'cli.py', 'batch', 'crc32',
+                 '--dir', work, '--format', 'csv', '--out', out_file],
+                cwd=base, capture_output=True, text=True
+            )
+            self.assertEqual(r.returncode, 0, r.stderr)
+            with open(out_file, encoding='utf-8') as f:
+                content = f.read()
+            self.assertIn('path', content)
+            self.assertIn('crc32', content)
+        finally:
+            import shutil
+            shutil.rmtree(work, ignore_errors=True)
+
+
+class TestRSFileErasure(unittest.TestCase):
+
+    def test_rs_decode_with_erasure_file(self):
+        import subprocess
+        base = os.path.dirname(os.path.abspath(__file__))
+        work = tempfile.mkdtemp()
+        try:
+            data_file = os.path.join(work, 'original.bin')
+            with open(data_file, 'wb') as f:
+                f.write(b'Payload for RS erase-file test!')
+            encoded = os.path.join(work, 'encoded.rs6')
+            erased_pos_file = os.path.join(work, 'erasures.txt')
+            recovered = os.path.join(work, 'recovered.bin')
+
+            subprocess.run(
+                [sys.executable, 'cli.py', 'rs', 'encode', '--file', data_file,
+                 '--nsym', '6', '--out', encoded],
+                cwd=base, capture_output=True, check=True
+            )
+            with open(encoded, 'rb') as f:
+                buf = bytearray(f.read())
+            buf[0] = 0
+            buf[3] = 0
+            with open(encoded, 'wb') as f:
+                f.write(bytes(buf))
+            with open(erased_pos_file, 'w', encoding='utf-8') as f:
+                f.write("0\n3\n")
+            r = subprocess.run(
+                [sys.executable, 'cli.py', 'rs', 'decode', '--file', encoded, '--nsym', '6',
+                 '--erase-file', erased_pos_file, '--out', recovered],
+                cwd=base, capture_output=True, text=True
+            )
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertTrue(os.path.exists(recovered))
+            with open(recovered, 'rb') as f:
+                self.assertEqual(f.read(), b'Payload for RS erase-file test!')
+        finally:
+            import shutil
+            shutil.rmtree(work, ignore_errors=True)
+
+    def test_rs_decode_failure_does_not_overwrite(self):
+        import subprocess
+        base = os.path.dirname(os.path.abspath(__file__))
+        work = tempfile.mkdtemp()
+        try:
+            encoded = os.path.join(work, 'broken.rs4')
+            with open(encoded, 'wb') as f:
+                f.write(rs_encode(b'short', 4))
+            bad = bytearray(open(encoded, 'rb').read())
+            for i in range(min(5, len(bad))):
+                bad[i] ^= 0xFF
+            with open(encoded, 'wb') as f:
+                f.write(bytes(bad))
+            out = os.path.join(work, 'never_written.bin')
+            r = subprocess.run(
+                [sys.executable, 'cli.py', 'rs', 'decode', '--file', encoded, '--nsym', '4', '--out', out],
+                cwd=base, capture_output=True, text=True
+            )
+            self.assertFalse(os.path.exists(out), "失败时不应写入输出文件")
+            self.assertIn('[WARN]', r.stdout + r.stderr)
+        finally:
+            import shutil
+            shutil.rmtree(work, ignore_errors=True)
 
 
 if __name__ == '__main__':

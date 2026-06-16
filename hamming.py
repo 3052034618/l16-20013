@@ -150,6 +150,59 @@ def hamming_encode_bytes(data: bytes) -> list:
     return blocks
 
 
+BLOCK_BITS = 13
+
+
+def hamming_blocks_to_hex(blocks: list) -> str:
+    """
+    将汉明码块序列打包为可复制的十六进制串
+
+    每 8 个比特打包为 1 个字节，不足补 0。
+
+    Args:
+        blocks: 汉明码块列表
+
+    Returns:
+        十六进制字符串，可直接用于 hamming_hex_to_blocks 还原
+    """
+    all_bits = []
+    for blk in blocks:
+        all_bits.extend(blk)
+    padding = (8 - len(all_bits) % 8) % 8
+    all_bits.extend([0] * padding)
+
+    out = bytearray()
+    for i in range(0, len(all_bits), 8):
+        b = 0
+        for j in range(8):
+            b = (b << 1) | all_bits[i + j]
+        out.append(b)
+    return out.hex()
+
+
+def hamming_hex_to_blocks(hex_str: str) -> list:
+    """
+    将十六进制串还原为汉明码块列表（与 hamming_blocks_to_hex 互逆）
+
+    Args:
+        hex_str: 十六进制字符串
+
+    Returns:
+        汉明码块列表
+    """
+    raw = bytes.fromhex(hex_str)
+    bits = [(byte >> (7 - i)) & 1 for byte in raw for i in range(8)]
+
+    blocks = []
+    for start in range(0, len(bits), BLOCK_BITS):
+        chunk = bits[start:start + BLOCK_BITS]
+        if len(chunk) == BLOCK_BITS or any(chunk):
+            while len(chunk) < BLOCK_BITS:
+                chunk.append(0)
+            blocks.append(chunk)
+    return blocks
+
+
 def hamming_decode_bytes(blocks: list) -> tuple:
     """
     对扩展汉明码块列表进行解码
