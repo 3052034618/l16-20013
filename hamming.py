@@ -1,43 +1,48 @@
 """
-汉明码 (Hamming Code) 模块 - 编码与单比特纠错
+扩展汉明码 (Extended Hamming Code / SEC-DED) 模块
 
-汉明码原理：
-- 在数据位之间插入校验位，使得每个校验位负责一组特定的数据位
-- 通过校验位的奇偶性错误组合（称为"伴随式"或"校正子"），可以精确定位出错的比特位
-- 能纠正 1 个比特错误，检测 2 个比特错误（使用扩展汉明码时）
+SEC-DED = Single Error Correction, Double Error Detection
+
+原理：
+- 在标准汉明码基础上增加一个整体校验位（位置 0）
+- 位置 0 覆盖所有比特（包括其他校验位和数据位）
+- 解码时通过整体校验位 + 伴随式联合判断：
+  - 整体校验 OK + 伴随式 = 0 → 无错误
+  - 整体校验 FAIL + 伴随式 ≠ 0 → 单比特错误，可纠正
+  - 整体校验 OK + 伴随式 ≠ 0 → 双比特错误，不可纠正
+  - 整体校验 FAIL + 伴随式 = 0 → 位置 0（整体校验位本身）出错
 
 校验位排布规则（1-indexed）：
-- 位置 2^k (1, 2, 4, 8, 16, ...) 放置校验位
-- 其余位置放置数据位
-- 第 i 个校验位（位置 2^(i-1)）负责所有位置编号中第 i 位为 1 的比特位
+- 位置 0: 整体校验位（SEC-DED 扩展）
+- 位置 2^k (1, 2, 4, 8, ...): 汉明校验位
+- 其余位置: 数据位
+- 第 i 个汉明校验位（位置 2^(i-1)）负责位置编号中第 i 位为 1 的比特
 """
-
-import math
 
 
 def hamming_encode(data_bits: list) -> list:
     """
-    汉明码编码
+    扩展汉明码编码（SEC-DED）
 
-    将数据位编码为汉明码，插入校验位。
-    使用偶校验（parity）。
+    在标准汉明码基础上增加位置 0 的整体校验位。
+    8 位数据 → 4 位汉明校验 + 1 位整体校验 = 13 位码字。
 
     Args:
         data_bits: 数据位列表（0/1 整数）
 
     Returns:
-        编码后的汉明码比特列表（第 0 位未使用，从第 1 位开始）
+        编码后的比特列表（索引 0 是整体校验位，索引 1 起是标准汉明码）
     """
     m = len(data_bits)
     r = 0
     while (2 ** r) < (m + r + 1):
         r += 1
 
-    total_bits = m + r
-    hamming = [0] * (total_bits + 1)
+    total_hamming = m + r
+    hamming = [0] * (total_hamming + 1)
 
     data_index = 0
-    for i in range(1, total_bits + 1):
+    for i in range(1, total_hamming + 1):
         if (i & (i - 1)) == 0:
             pass
         else:
@@ -47,66 +52,89 @@ def hamming_encode(data_bits: list) -> list:
     for i in range(r):
         parity_pos = 2 ** i
         parity = 0
-        for j in range(parity_pos, total_bits + 1):
+        for j in range(parity_pos, total_hamming + 1):
             if j & parity_pos:
                 parity ^= hamming[j]
         hamming[parity_pos] = parity
 
+    overall = 0
+    for i in range(1, total_hamming + 1):
+        overall ^= hamming[i]
+    hamming[0] = overall
+
     return hamming
 
 
-def hamming_decode(hamming_bits: list) -> tuple:
+def hamming_decode(bits: list) -> tuple:
     """
-    汉明码解码与纠错
+    扩展汉明码解码（SEC-DED）
 
-    检测并纠正单比特错误，返回原始数据。
+    通过整体校验位 + 伴随式联合判断错误类型：
+    - 无错误: 整体校验 OK + 伴随式 = 0
+    - 单比特可纠正: 整体校验 FAIL + 伴随式 ≠ 0
+    - 双比特不可纠正: 整体校验 OK + 伴随式 ≠ 0
+    - 整体校验位本身出错: 整体校验 FAIL + 伴随式 = 0
 
     Args:
-        hamming_bits: 汉明码比特列表（从第 1 位开始）
+        bits: 编码比特列表（索引 0 是整体校验位）
 
     Returns:
-        (数据位列表, 错误位置, 是否有错误, 是否不可纠正)
-        - 错误位置: 0 表示无错误，否则为出错的比特位置（1-indexed）
-        - 不可纠正: True 表示检测到多位错误但无法纠正
+        (数据位列表, 错误位置, 错误类型)
+        - 错误位置: 0 = 无错/整体校验位, >0 = 出错比特位置
+        - 错误类型: "none" | "correctable" | "double" | "parity_bit"
     """
-    total_bits = len(hamming_bits) - 1
+    overall_check = 0
+    for b in bits:
+        overall_check ^= b
+
+    total_hamming = len(bits) - 1
     r = 0
-    while (2 ** r) <= total_bits:
+    while (2 ** r) <= total_hamming:
         r += 1
 
-    error_pos = 0
+    syndrome = 0
     for i in range(r):
         parity_pos = 2 ** i
         parity = 0
-        for j in range(parity_pos, total_bits + 1):
+        for j in range(parity_pos, total_hamming + 1):
             if j & parity_pos:
-                parity ^= hamming_bits[j]
+                parity ^= bits[j]
         if parity != 0:
-            error_pos += parity_pos
+            syndrome += parity_pos
 
-    has_error = error_pos > 0
-    uncorrectable = False
-
-    if has_error:
-        if error_pos > total_bits:
-            uncorrectable = True
+    if overall_check == 0 and syndrome == 0:
+        error_type = "none"
+        error_pos = 0
+    elif overall_check != 0 and syndrome != 0:
+        if syndrome <= total_hamming:
+            error_type = "correctable"
+            error_pos = syndrome
+            bits[error_pos] ^= 1
         else:
-            hamming_bits[error_pos] ^= 1
+            error_type = "double"
+            error_pos = syndrome
+    elif overall_check != 0 and syndrome == 0:
+        error_type = "parity_bit"
+        error_pos = 0
+        bits[0] ^= 1
+    else:
+        error_type = "double"
+        error_pos = syndrome
 
     data_bits = []
-    for i in range(1, total_bits + 1):
+    for i in range(1, total_hamming + 1):
         if (i & (i - 1)) != 0:
-            data_bits.append(hamming_bits[i])
+            data_bits.append(bits[i])
 
-    return data_bits, error_pos, has_error, uncorrectable
+    return data_bits, error_pos, error_type
 
 
 def hamming_encode_bytes(data: bytes) -> list:
     """
-    对字节数据进行汉明编码
+    对字节数据进行扩展汉明编码
 
-    将每个字节编码为一个汉明码块。
-    8 位数据需要 4 位校验位，共 12 位。
+    将每个字节编码为一个 SEC-DED 块。
+    8 位数据 → 13 位码字（4 汉明校验 + 1 整体校验）。
 
     Args:
         data: 输入字节数据
@@ -124,20 +152,21 @@ def hamming_encode_bytes(data: bytes) -> list:
 
 def hamming_decode_bytes(blocks: list) -> tuple:
     """
-    对汉明码块列表进行解码，恢复字节数据
+    对扩展汉明码块列表进行解码
 
     Args:
         blocks: 汉明码块列表
 
     Returns:
         (恢复的字节数据, 错误信息列表)
+        错误信息中 error_type 为 "none"/"correctable"/"double"/"parity_bit"
     """
     result_bytes = []
     errors = []
 
     for block_idx, block in enumerate(blocks):
         block_copy = block.copy()
-        data_bits, error_pos, has_error, uncorrectable = hamming_decode(block_copy)
+        data_bits, error_pos, error_type = hamming_decode(block_copy)
 
         byte_val = 0
         for bit in data_bits:
@@ -147,8 +176,7 @@ def hamming_decode_bytes(blocks: list) -> tuple:
         errors.append({
             'block': block_idx,
             'error_pos': error_pos,
-            'has_error': has_error,
-            'uncorrectable': uncorrectable
+            'error_type': error_type
         })
 
     return bytes(result_bytes), errors
@@ -160,15 +188,15 @@ def flip_bit(bits: list, pos: int) -> None:
 
     Args:
         bits: 比特列表
-        pos: 位置（1-indexed）
+        pos: 位置（0-indexed，0 是整体校验位，1-12 是汉明码位）
     """
-    if 1 <= pos < len(bits):
+    if 0 <= pos < len(bits):
         bits[pos] ^= 1
 
 
 def hamming_error_capability(m: int = 8) -> dict:
     """
-    返回汉明码的错误检测和纠错能力
+    返回扩展汉明码的错误检测和纠错能力
 
     Args:
         m: 数据位数量
@@ -182,12 +210,14 @@ def hamming_error_capability(m: int = 8) -> dict:
 
     return {
         "数据位数": m,
-        "校验位数": r,
-        "总码长": m + r,
-        "码率": f"{m}/{m + r} ≈ {m / (m + r):.2f}",
-        "纠错能力": "可纠正 1 个比特错误",
-        "检错能力": "可检测 2 个比特错误（但无法区分是1位还是2位错，因此默认只纠正1位）",
-        "最小汉明距离": 3,
-        "原理说明": "通过校验位的组合定位错误位置。每个校验位检查一组特定位置的比特，"
-                    "错误位置的二进制表示就是所有出错校验位的编号之和。"
+        "汉明校验位数": r,
+        "整体校验位数": 1,
+        "总校验位数": r + 1,
+        "总码长": m + r + 1,
+        "码率": f"{m}/{m + r + 1} ≈ {m / (m + r + 1):.2f}",
+        "纠错能力": "可纠正 1 个比特错误（SEC）",
+        "检错能力": "可检测 2 个比特错误（DED），明确区分单错/双错",
+        "最小汉明距离": 4,
+        "原理说明": "扩展汉明码（SEC-DED）在标准汉明码基础上增加一个整体校验位，"
+                    "使最小汉明距离从 3 提升到 4，从而能区分单比特错和双比特错。"
     }

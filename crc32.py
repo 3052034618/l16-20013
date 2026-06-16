@@ -1,20 +1,46 @@
 """
-CRC32 校验模块 - 查表法加速实现
+CRC32 校验模块 - 查表法加速实现（标准兼容版）
 
-标准 CRC32 多项式: 0x04C11DB7 (G(x) = x^32 + x^26 + x^23 + x^22 + x^16 + x^12 + x^11 + x^10 + x^8 + x^7 + x^5 + x^4 + x^2 + x + 1)
+标准 CRC-32 (IEEE 802.3 / ISO/IEC 13239):
+- 生成多项式: 0x04C11DB7
+- 反射多项式: 0xEDB88320（用于查表法，结果与 zlib/zip 一致）
+- 初始值: 0xFFFFFFFF
+- 最终异或: 0xFFFFFFFF
+- 标准校验: crc32(b"123456789") == 0xCBF43926
 """
 
 
-def _crc32_generate_table(polynomial: int = 0x04C11DB7) -> list:
+def _crc32_generate_table_reflected(reflect_poly: int = 0xEDB88320) -> list:
     """
-    生成 CRC32 查找表
+    生成 CRC32 反射查找表（标准兼容）
 
-    对于每个字节(0-255)，预先计算其对应的 CRC32 值。
-    原理：将每个字节看作一个 8 位消息，计算其 CRC32，
-    后续可以将大消息按字节拆分，通过查表快速合并结果。
+    反射多项式是正向多项式的位反转，每次处理字节的最低位而非最高位，
+    这使得结果与 zlib、PNG、ZIP 等标准工具完全一致。
 
     Args:
-        polynomial: CRC32 多项式（默认标准 0x04C11DB7）
+        reflect_poly: 反射后的 CRC32 多项式（0xEDB88320）
+
+    Returns:
+        长度为 256 的查找表
+    """
+    table = []
+    for i in range(256):
+        crc = i
+        for _ in range(8):
+            if crc & 1:
+                crc = (crc >> 1) ^ reflect_poly
+            else:
+                crc >>= 1
+        table.append(crc)
+    return table
+
+
+def _crc32_generate_table_normal(polynomial: int = 0x04C11DB7) -> list:
+    """
+    生成 CRC32 正向查找表（非标准，保留用于教学对比）
+
+    Args:
+        polynomial: CRC32 正向多项式（0x04C11DB7）
 
     Returns:
         长度为 256 的查找表
@@ -32,24 +58,48 @@ def _crc32_generate_table(polynomial: int = 0x04C11DB7) -> list:
     return table
 
 
-CRC32_TABLE = _crc32_generate_table()
+CRC32_TABLE_REFLECTED = _crc32_generate_table_reflected()
+CRC32_TABLE_NORMAL = _crc32_generate_table_normal()
+
+
+def crc32(data: bytes) -> int:
+    """
+    标准 CRC32 校验（反射查表法，结果与 zlib/binascii 一致）
+
+    等价于 zlib.crc32(data) 的无符号结果。
+    crc32(b"123456789") == 0xCBF43926
+
+    Args:
+        data: 输入字节数据
+
+    Returns:
+        32 位无符号 CRC 值
+    """
+    crc = 0xFFFFFFFF
+    for byte in data:
+        index = (crc ^ byte) & 0xFF
+        crc = (crc >> 8) ^ CRC32_TABLE_REFLECTED[index]
+    return crc ^ 0xFFFFFFFF
 
 
 def crc32_naive(data: bytes, polynomial: int = 0x04C11DB7, init_value: int = 0xFFFFFFFF) -> int:
     """
-    朴素 CRC32 实现（逐位计算）- 用于教学对比
+    朴素 CRC32 实现（逐位计算，非标准正向多项式）- 保留用于教学对比
 
     直接模拟多项式除法：
     - 将数据左移 32 位（相当于乘以 x^32）
     - 逐位与多项式进行模 2 除法（异或）
 
+    注意：此函数使用正向多项式，结果与标准 CRC-32 不同。
+    标准结果请使用 crc32() 函数。
+
     Args:
         data: 输入字节数据
-        polynomial: CRC32 多项式
+        polynomial: CRC32 正向多项式
         init_value: 初始值（预置）
 
     Returns:
-        32 位 CRC 值
+        32 位 CRC 值（正向多项式计算结果，非标准）
     """
     crc = init_value
     for byte in data:
@@ -63,28 +113,19 @@ def crc32_naive(data: bytes, polynomial: int = 0x04C11DB7, init_value: int = 0xF
     return crc ^ 0xFFFFFFFF
 
 
-def crc32_fast(data: bytes, init_value: int = 0xFFFFFFFF) -> int:
+def crc32_fast(data: bytes) -> int:
     """
-    查表法 CRC32 实现 - 逐字节查表加速
+    查表法 CRC32 实现（标准兼容，与 crc32() 相同）
 
-    核心思想：预先计算每个字节对应的 CRC32 增量，
-    实际计算时每次处理一个字节，而不是一个比特，
-    速度提升约 8 倍。
-
-    公式：CRC(message) = CRC(CRC(message[:-1]) << 8) XOR message[-1] 的 CRC
+    保留此函数名以兼容旧代码。建议直接使用 crc32()。
 
     Args:
         data: 输入字节数据
-        init_value: 初始值（预置）
 
     Returns:
-        32 位 CRC 值
+        32 位 CRC 值（与标准一致）
     """
-    crc = init_value
-    for byte in data:
-        index = ((crc >> 24) ^ byte) & 0xFF
-        crc = ((crc << 8) ^ CRC32_TABLE[index]) & 0xFFFFFFFF
-    return crc ^ 0xFFFFFFFF
+    return crc32(data)
 
 
 def crc32_append(data: bytes, crc_value: int) -> bytes:
@@ -116,7 +157,7 @@ def crc32_verify(data_with_crc: bytes) -> tuple:
 
     data = data_with_crc[:-4]
     expected_crc = int.from_bytes(data_with_crc[-4:], byteorder='little')
-    actual_crc = crc32_fast(data)
+    actual_crc = crc32(data)
 
     return actual_crc == expected_crc, data, actual_crc, expected_crc
 

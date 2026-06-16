@@ -316,55 +316,195 @@ def forney_algorithm(syndromes, error_loc_poly, error_positions, msg_len):
     return error_values
 
 
-def rs_decode(msg_with_ecc, nsym):
+def rs_decode(msg_with_ecc, nsym, erase_pos=None):
     """
-    里德-所罗门解码与纠错
+    里德-所罗门解码与纠错（支持擦除位置）
+
+    擦除（erasure）是已知位置的错误。已知擦除位置后：
+    - 纯擦除：可纠正 nsym 个符号
+    - 擦除 + 未知错误：需满足 2*t + e ≤ nsym（e = 擦除数，t = 未知错误数）
 
     步骤：
     1. 计算伴随式
-    2. 如果伴随式全为 0，无错误，直接返回数据
-    3. 用 Berlekamp-Massey 算法求错误位置多项式
-    4. 用 Chien 搜索找出错误位置
-    5. 用 Forney 算法计算错误值
-    6. 纠正错误
+    2. 如果伴随式全为 0 且无擦除，无错误
+    3. 用擦除位置初始化错误位置多项式
+    4. 用 Berlekamp-Massey 算法求未知错误位置多项式
+    5. 合并擦除和错误位置
+    6. 用 Forney 算法计算错误值
+    7. 纠正错误
 
     Args:
         msg_with_ecc: 带有校验符号的数据（bytes）
         nsym: 校验符号数量
+        erase_pos: 擦除位置列表（0-indexed，可选）
 
     Returns:
-        (原始数据, 是否有错误, 错误位置列表, 错误值列表, 是否纠正失败)
+        (原始数据, 错误信息字典)
+        错误信息字典包含：
+        - has_error: 是否有错误
+        - error_positions: 所有错误位置（含擦除）
+        - error_values: 对应的错误值
+        - failed: 是否纠正失败
+        - failure_reason: 失败原因字符串（失败时）
     """
+    if erase_pos is None:
+        erase_pos = []
+
     msg = list(msg_with_ecc)
     msg_len = len(msg)
 
+    erase_pos = [p for p in erase_pos if 0 <= p < msg_len]
+
     syndromes = rs_calc_syndromes(msg, nsym)
 
-    if all(s == 0 for s in syndromes):
+    if all(s == 0 for s in syndromes) and not erase_pos:
         data = bytes(msg[:-nsym]) if nsym > 0 else bytes(msg)
-        return data, False, [], [], False
+        return data, {
+            'has_error': False,
+            'error_positions': [],
+            'error_values': [],
+            'failed': False,
+            'failure_reason': ''
+        }
 
-    error_loc_poly = berlekamp_massey(syndromes)
-
-    error_positions = chien_search(error_loc_poly, msg_len)
-
-    t = nsym // 2
-    if len(error_positions) > t or len(error_positions) == 0:
+    e = len(erase_pos)
+    if e > nsym:
         data = bytes(msg[:-nsym]) if nsym > 0 else bytes(msg)
-        return data, True, error_positions, [], True
+        return data, {
+            'has_error': True,
+            'error_positions': erase_pos,
+            'error_values': [],
+            'failed': True,
+            'failure_reason': f'擦除数({e})超过校验符号数({nsym})，无法纠正'
+        }
 
-    error_values = forney_algorithm(syndromes, error_loc_poly, error_positions, msg_len)
+    erase_loc = _erase_location_poly(erase_pos, msg_len)
 
-    for pos, val in zip(error_positions, error_values):
+    modified_syndromes = _modify_syndromes_for_erasures(syndromes, erase_loc)
+
+    if e == nsym:
+        error_loc = [1]
+    else:
+        error_loc = berlekamp_massey(modified_syndromes)
+
+    combined_loc = poly_mul_lowest_first(erase_loc, error_loc)
+
+    all_positions = chien_search(combined_loc, msg_len)
+
+    max_errors = (nsym - e) // 2
+    unknown_positions = [p for p in all_positions if p not in erase_pos]
+
+    if len(unknown_positions) > max_errors:
+        data = bytes(msg[:-nsym]) if nsym > 0 else bytes(msg)
+        return data, {
+            'has_error': True,
+            'error_positions': all_positions,
+            'error_values': [],
+            'failed': True,
+            'failure_reason': f'未知错误数({len(unknown_positions)})超过纠正能力({max_errors})，'
+                              f'擦除数({e}) + 2*未知错误({len(unknown_positions)}) = '
+                              f'{e + 2 * len(unknown_positions)} > nsym({nsym})'
+        }
+
+    if not all_positions and e > 0:
+        all_positions = list(erase_pos)
+
+    if not all_positions:
+        data = bytes(msg[:-nsym]) if nsym > 0 else bytes(msg)
+        return data, {
+            'has_error': True,
+            'error_positions': [],
+            'error_values': [],
+            'failed': True,
+            'failure_reason': '伴随式非零但无法定位错误'
+        }
+
+    error_values = forney_algorithm(syndromes, combined_loc, all_positions, msg_len)
+
+    for pos, val in zip(all_positions, error_values):
         msg[pos] ^= val
 
     syndromes_after = rs_calc_syndromes(msg, nsym)
     if all(s == 0 for s in syndromes_after):
         data = bytes(msg[:-nsym]) if nsym > 0 else bytes(msg)
-        return data, True, error_positions, error_values, False
+        return data, {
+            'has_error': True,
+            'error_positions': all_positions,
+            'error_values': error_values,
+            'failed': False,
+            'failure_reason': ''
+        }
     else:
         data = bytes(msg[:-nsym]) if nsym > 0 else bytes(msg)
-        return data, True, error_positions, error_values, True
+        return data, {
+            'has_error': True,
+            'error_positions': all_positions,
+            'error_values': error_values,
+            'failed': True,
+            'failure_reason': '纠错后伴随式仍非零，纠正失败'
+        }
+
+
+def _erase_location_poly(erase_pos, msg_len):
+    """
+    由擦除位置构造擦除位置多项式
+
+    Λ_e(x) = Π(1 - α^(msg_len-1-pos_j) * x) for each erasure pos_j
+
+    返回最低次在前的系数列表。
+
+    Args:
+        erase_pos: 擦除位置列表（0-indexed）
+        msg_len: 消息总长度
+
+    Returns:
+        擦除位置多项式系数列表（最低次在前）
+    """
+    result = [1]
+    for pos in erase_pos:
+        Xj = GF256.pow(2, msg_len - 1 - pos)
+        term = [1, GF256.mul(Xj, 1)]
+        new_result = [0] * (len(result) + 1)
+        for i in range(len(result)):
+            new_result[i] ^= result[i]
+            new_result[i + 1] ^= GF256.mul(result[i], term[1])
+        result = new_result
+    return result
+
+
+def _modify_syndromes_for_erasures(syndromes, erase_loc):
+    """
+    利用擦除位置多项式修正伴随式，用于 BM 算法求未知错误
+
+    Args:
+        syndromes: 原始伴随式
+        erase_loc: 擦除位置多项式（最低次在前）
+
+    Returns:
+        修正后的伴随式
+    """
+    nsym = len(syndromes)
+    e = len(erase_loc) - 1
+
+    modified = list(syndromes)
+    for i in range(nsym - 1, e - 1, -1):
+        for j in range(1, e + 1):
+            modified[i] ^= GF256.mul(erase_loc[j], modified[i - j])
+
+    return modified[e:]
+
+
+def poly_mul_lowest_first(p1, p2):
+    """多项式乘法（最低次在前）"""
+    if not p1 or not p2:
+        return [0]
+    result = [0] * (len(p1) + len(p2) - 1)
+    for i in range(len(p1)):
+        for j in range(len(p2)):
+            result[i + j] ^= GF256.mul(p1[i], p2[j])
+    while len(result) > 1 and result[-1] == 0:
+        result.pop()
+    return result
 
 
 def rs_error_capability(nsym):
